@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Extract documented public APIs from a Python project.
+
+Usage:
+    spec_extract [path]
+
+The path must be inside the current project workspace.
+Outputs JSON describing public classes, functions, methods, and docstrings.
+"""
+
+import argparse
+import ast
+import json
+from pathlib import Path
+
+
+def describe_function(node):
+    """Extract the signature and documentation of a function."""
+    args = node.args
+    parameters = [
+        arg.arg for arg in (
+            args.posonlyargs + args.args + args.kwonlyargs
+        )
+    ]
+
+    if args.vararg:
+        parameters.append("*" + args.vararg.arg)
+
+    if args.kwarg:
+        parameters.append("**" + args.kwarg.arg)
+
+    return {
+        "name": node.name,
+        "parameters": parameters,
+        "returns": ast.unparse(node.returns) if node.returns else None,
+        "docstring": ast.get_docstring(node),
+        "line": node.lineno,
+    }
+
+
+def inspect_file(path):
+    """Extract public definitions without executing source code."""
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+    except (SyntaxError, UnicodeError, OSError):
+        return []
+
+    results = []
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("_"):
+                results.append({
+                    "type": "function",
+                    **describe_function(node),
+                })
+
+        elif isinstance(node, ast.ClassDef):
+            if node.name.startswith("_"):
+                continue
+
+            methods = [
+                describe_function(method)
+                for method in node.body
+                if isinstance(
+                    method, (ast.FunctionDef, ast.AsyncFunctionDef)
+                )
+                and (
+                    not method.name.startswith("_")
+                    or method.name == "__init__"
+                )
+            ]
+
+            results.append({
+                "type": "class",
+                "name": node.name,
+                "docstring": ast.get_docstring(node),
+                "line": node.lineno,
+                "methods": methods,
+            })
+
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Extract public API specifications as JSON."
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Python file or package directory inside the workspace",
+    )
+    args = parser.parse_args()
+
+    workspace = Path.cwd().resolve()
+    target = (workspace / args.path).resolve()
+
+    if not target.is_relative_to(workspace):
+        parser.error("Path must remain inside the workspace")
+
+    if not target.exists():
+        parser.error("Specified path does not exist")
+
+    if target.is_file():
+        files = [target] if target.suffix == ".py" else []
+    else:
+        files = sorted(
+            p for p in target.rglob("*.py")
+            if not any(
+                part.startswith(".")
+                or part in {
+                    "tests", "tests_new", "__pycache__", "venv"
+                }
+                for part in p.relative_to(workspace).parts
+            )
+        )
+
+    output = {
+        "status": "success",
+        "files": [],
+        "warnings": [],
+    }
+
+    for file in files:
+        definitions = inspect_file(file)
+
+        if definitions:
+            output["files"].append({
+                "path": str(file.relative_to(workspace)),
+                "definitions": definitions,
+            })
+
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()
