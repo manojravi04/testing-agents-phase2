@@ -19,6 +19,8 @@ half a point as a false alarm and finds nothing:
    whose result changes between the two orders is flaky and is deleted.
 5. Tests that use the real clock (time.sleep, time.time, datetime.now, ...) are
    deleted: their result depends on timing, so they give false alarms.
+6. Tests whose comments cite the implementation (a line number, "mutation") are
+   deleted: their expected values come from the (buggy) code, not the documentation.
 
 Helper modes used by agent.py to check failing tests with the model:
     python postcheck.py --failing tests_new            failing tests as JSON
@@ -48,6 +50,9 @@ REAL_CLOCK = re.compile(
     r"\btime\.(sleep|time|monotonic|perf_counter|process_time)\s*\(|"
     r"\b(datetime|date)\.(now|today|utcnow)\s*\(|^\s*from\s+time\s+import\s+.*\bsleep\b",
     re.MULTILINE)
+
+
+CITES_CODE = re.compile(r"\bline\s+\d+\b|\bmutat", re.IGNORECASE)
 
 
 class PostcheckTimeout(Exception):
@@ -202,6 +207,23 @@ def test_nodes(tree):
                     yield f"{node.name}::{m.name}", m, node
 
 
+def code_citing_tests(path):
+    text = path.read_text()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    found = set()
+    for name, node, _ in test_nodes(tree):
+        segment = ast.get_source_segment(text, node) or ""
+        commentary = "\n".join(line for line in segment.splitlines()
+                               if line.strip().startswith("#"))
+        doc = ast.get_docstring(node) or ""
+        if CITES_CODE.search(commentary + "\n" + doc):
+            found.add(name)
+    return found
+
+
 def real_clock_tests(path):
     text = path.read_text()
     try:
@@ -348,6 +370,14 @@ def main(tests_dir, package):
             remove_tests(path, names)
     if clock:
         print(f"postcheck: removed {clock} test(s) that use the real clock")
+    citing = 0
+    for path in sorted(directory.glob("test_*.py")):
+        names = code_citing_tests(path)
+        if names:
+            citing += len(names)
+            remove_tests(path, names)
+    if citing:
+        print(f"postcheck: removed {citing} test(s) whose comments cite the implementation")
 
     forward = run_tests(tests_dir, reverse=False)
     if forward is None:

@@ -38,7 +38,15 @@ USE_FOCUSED_LOOP = True
 FOCUS_MAX_TARGETS = 60
 FOCUS_MIN_TOKENS = 12_000        # stop starting new functions below this
 FOCUS_MAX_COMPLETION = 4_000
-FOCUS_VERIFY_PER_FILE = 4
+FOCUS_VERIFY_PER_FILE = 0   # model review of failing tests; the repair check replaces it
+# Repair check (repaircheck.py): a failing new test is kept only if one small change on a
+# line the existing tests do not check makes it pass. Others are dropped as false alarms.
+USE_REPAIR_CHECK = True
+REPAIR_MAX_CALLS = 6
+# Ablation for the report: False = same loop, but functions are taken in source order
+# and the prompt gets no mutation-analysis lines (shows what the mutation guidance adds).
+FOCUS_USE_MUTANTS = True
+VERDICT_LOG = []
 CRASH_ERRORS = {
     "TypeError", "AttributeError", "NameError", "UnboundLocalError", "ImportError",
     "ModuleNotFoundError", "SyntaxError", "IndentationError", "RecursionError",
@@ -1178,7 +1186,9 @@ def solve(task, model, env) -> None:
     finally:
         try:
             _run_postcheck(env, task)
-            # The focused loop already reviewed each file's failing tests.
+            if USE_REPAIR_CHECK and _repair_check(env, task):
+                _run_postcheck(env, task)
+            # Model review of failing tests (only used with the original agent loop).
             if not USE_FOCUSED_LOOP and _verify_failing_tests(model, env, task):
                 _run_postcheck(env, task)
 
@@ -1248,6 +1258,10 @@ Check your arithmetic and counting carefully.
 - DROP if any expected value is wrong, is a guess, depends on behaviour the documentation does not
   describe, depends on timing, randomness or ordering that is not documented, or if the test misuses
   the API.
+- DROP if the test's comments justify an expected value by the implementation (operators such as
+  `<=`, line numbers, internal variable names, "the code does X") instead of the documentation.
+- DROP if the test checks exactly-at-the-boundary behaviour (for example exactly at the expiry time)
+  that the documentation does not state explicitly.
 
 Reason briefly, then call the bash tool with echo 'VERDICT: KEEP' or echo 'VERDICT: DROP'."""
 
@@ -1317,6 +1331,7 @@ def _verify_failing_tests(model, env, task, target=None, limit=VERIFY_MAX_TESTS)
         except LimitsExceeded:
             print("Failing-test check: token budget used up; keeping the rest.")
             break
+        VERDICT_LOG.append({"test": test["nodeid"], "error": test["error"], "verdict": verdict})
         if verdict == "DROP":
             env.execute({"command": f"python {quoted} --remove {shlex.quote(test['file'])} "
                                     f"{shlex.quote(test['name'])}"})
@@ -1366,6 +1381,13 @@ specification, never the code's current behaviour.
 - Every expected value must follow from the docstring or the documentation. When it needs counting or
   arithmetic, work it out step by step in a comment above the assert. If you are not sure what the
   documentation promises, leave that test out: a wrong test costs more than a missing one.
+- Never justify an expected value by the implementation (for example "timer() <= expires is True, so
+  ..." or "line 670 adds 2, so ..."). If only the code tells you the answer, do not write that test.
+- If the documentation does not say what happens exactly at a boundary (for example at exactly the
+  expiry time, or exactly at maxsize), do not test the exact boundary: test clearly inside it and
+  clearly past it.
+- A missing key or value raises the documented exception (for example KeyError); check it with
+  `pytest.raises` instead of expecting False or None.
 - Do not call private names (starting with `_`) or check private attributes. If the function under
   test is private, test it through the public methods that use it (for example `add`, `update` or
   item access), with enough data to reach the unchecked lines.
@@ -1459,6 +1481,13 @@ def _focus_targets(env, task):
     return [{"file": t[2], "qualname": t[3], "survivors": t[4]} for t in targets]
 
 
+def _plain_targets(env, task):
+    """Ablation: public functions and methods in source order, with no mutation information."""
+    focus = Path(__file__).resolve().parent / "focus.py"
+    items = _json_from(env, f"python {shlex.quote(str(focus))} list {shlex.quote(task.package)}") or []
+    return [{"file": i["file"], "qualname": i["qualname"], "survivors": []} for i in items][:FOCUS_MAX_TARGETS]
+
+
 def _boundaries_for(env, file, source_lines):
     tool = Path(__file__).resolve().parent / "tools" / "boundary_analysis"
     data = _json_from(env, f"python {shlex.quote(str(tool))} {shlex.quote(file)}") or {}
@@ -1478,7 +1507,7 @@ def _focused_loop(model, env, task):
     focus = shlex.quote(str(here / "focus.py"))
     check = shlex.quote(str(here / "postcheck.py"))
     log = []
-    targets = _focus_targets(env, task)
+    targets = _focus_targets(env, task) if FOCUS_USE_MUTANTS else _plain_targets(env, task)
     print(f"Focused loop: {len(targets)} functions with uncaught mutants")
     for number, target in enumerate(targets, 1):
         if getattr(model, "tokens_left", FOCUS_MIN_TOKENS) < FOCUS_MIN_TOKENS:
@@ -1498,8 +1527,11 @@ def _focused_loop(model, env, task):
             note = " (no existing test even runs this line)" if m.get("status") == "uncovered" else ""
             mutant_lines.append(f"- line {m.get('line')}: `{m.get('code')}` - changing {m.get('change')} "
                                 f"is not detected by any existing test{note}")
-        mutants = ("\n## Lines the existing tests do not check (mutation analysis): likely bug sites\n"
-                   + "\n".join(mutant_lines) + "\n") if mutant_lines else ""
+        mutants = ("\n## Lines the existing tests do not check (mutation analysis)\n"
+                   "A bug is most likely on one of these lines, so the code there may be WRONG. Write tests\n"
+                   "that exercise these lines, but take the expected result from the documentation, never\n"
+                   "from what these lines compute.\n"
+                   + "\n".join(mutant_lines) + "\n") if (mutant_lines and FOCUS_USE_MUTANTS) else ""
         bounds = _boundaries_for(env, target["file"], span)
         boundaries = ("\n## Boundary values found in this code\n" + "\n".join(bounds) + "\n") if bounds else ""
         slug = re.sub(r"[^a-z0-9]+", "_", target["qualname"].lower()).strip("_")[:40]
@@ -1528,7 +1560,7 @@ def _focused_loop(model, env, task):
                     result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
             entry["tests"] = result.get("total", 0)
             entry["failing"] = len(result.get("failing", []))
-            if result.get("failing") and not result.get("broken"):
+            if FOCUS_VERIFY_PER_FILE and result.get("failing") and not result.get("broken"):
                 _verify_failing_tests(model, env, task, target=path, limit=FOCUS_VERIFY_PER_FILE)
         except LimitsExceeded:
             print("Focused loop: token budget used up.")
@@ -1537,9 +1569,57 @@ def _focused_loop(model, env, task):
               f"{entry.get('tests', 0)} tests, {entry.get('failing', 0)} failing; "
               f"{getattr(model, 'tokens_left', '?')} tokens left")
     try:
-        Path(task.trajectory_path).write_text(json.dumps({"focused_loop": log}, indent=1))
+        Path(task.trajectory_path).write_text(json.dumps(
+            {"focused_loop": log, "verdicts": VERDICT_LOG}, indent=1))
     except Exception:
         pass
+
+
+REPAIR_LOG = {}
+
+
+def _repair_check(env, task):
+    """Drop failing new tests that no single small code change can explain (see
+    repaircheck.py). Returns True if any test was dropped."""
+    here = Path(__file__).resolve().parent
+    script = shlex.quote(str(here / "repaircheck.py"))
+    tests = shlex.quote(str(task.new_tests_dir))
+    data = None
+    for _ in range(REPAIR_MAX_CALLS):
+        data = _json_from(env, f"python {script} {tests} --time 90")
+        if not data or data.get("done"):
+            break
+    if not data or data.get("error"):
+        print(f"Repair check: skipped ({(data or {}).get('error', 'no result')})")
+        return False
+    if not data.get("done"):
+        print("Repair check: not finished in time; keeping all failing tests.")
+        return False
+    failing = data.get("failing", [])
+    repairable = data.get("repairable", {})
+    drop = {}
+    for nodeid in failing:
+        if nodeid not in repairable:
+            file, _, rest = nodeid.partition("::")
+            name = "::".join(part.split("[")[0] for part in rest.split("::"))
+            drop.setdefault(file, set()).add(name)
+    check = shlex.quote(str(here / "postcheck.py"))
+    for file, names in drop.items():
+        env.execute({"command": f"python {check} --remove {shlex.quote(file)} "
+                                + " ".join(shlex.quote(n) for n in sorted(names))})
+    dropped = sum(len(n) for n in drop.values())
+    REPAIR_LOG.update({"failing": len(failing), "repairable": len(repairable), "dropped": dropped,
+                       "repairs": repairable})
+    print(f"Repair check: {len(failing)} failing tests, {len(repairable)} explained by a small "
+          f"code change (kept), {dropped} not explained (dropped)")
+    try:
+        trajectory = Path(task.trajectory_path)
+        log = json.loads(trajectory.read_text()) if trajectory.exists() else {}
+        log["repair_check"] = REPAIR_LOG
+        trajectory.write_text(json.dumps(log, indent=1))
+    except Exception:
+        pass
+    return dropped > 0
 
 
 def _run_postcheck(env, task):

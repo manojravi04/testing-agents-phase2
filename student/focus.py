@@ -135,8 +135,31 @@ def context(package, file, qualname):
     }
 
 
+def list_functions(package):
+    """Public functions and methods (plus common dunders) in source order."""
+    keep_dunders = {"__init__", "__getitem__", "__setitem__", "__delitem__", "__contains__",
+                    "__iter__", "__len__", "__eq__", "__add__"}
+    found = []
+    for path in sorted(Path(package).rglob("*.py")):
+        try:
+            tree = ast.parse(path.read_text())
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+                found.append({"file": str(path), "qualname": node.name})
+            elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                for m in node.body:
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                            not m.name.startswith("_") or m.name in keep_dunders):
+                        found.append({"file": str(path), "qualname": f"{node.name}.{m.name}"})
+    return found
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "context":
+    if len(sys.argv) == 3 and sys.argv[1] == "list":
+        print(json.dumps(list_functions(sys.argv[2])))
+    elif len(sys.argv) == 5 and sys.argv[1] == "context":
         print(json.dumps(context(sys.argv[2], sys.argv[3], sys.argv[4])))
     else:
         print(__doc__)
