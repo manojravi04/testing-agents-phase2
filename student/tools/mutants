@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""mutants: find code the existing tests do not check (mutation analysis).
+
+Usage: mutants [--target TEXT] [--time SECONDS] [--top N] [--json]
+
+Makes small changes (mutants) to the package's code, one at a time: comparison
+swaps (< <=, == !=), arithmetic swaps (+ -), and/or, removed `not`, constants +-1,
+True/False, min/max. Runs the existing tests in tests/ against each mutant.
+A mutant that no test fails on "survives": that line is not checked by the
+existing tests, so a bug there would go unnoticed. Write new tests there first.
+"not run by tests" means no existing test even executes that line.
+
+Results are cached in .mutants_cache.json, so running again tests more mutants.
+
+Options:
+  --target TEXT   only mutate functions whose file or name contains TEXT
+                  (e.g. --target LRUCache or --target sorteddict.py)
+  --time SECONDS  time budget for running mutants (default 80)
+  --top N         number of functions to list (default 20)
+  --json          print machine-readable JSON instead of text
+It does not say what the right behaviour is: read the docs before writing a test.
+"""
+
+import argparse
+import ast
+import hashlib
+import io
+import json
+import os
+import random
+import shutil
+import signal
+import sys
+import tempfile
+import time
+import tokenize
+from pathlib import Path
+
+CACHE = Path(".mutants_cache.json")
+SKIP_DIRS = {"tests", "tests_new", "docs", "build", "dist", ".git", "__pycache__"}
+
+OP_SWAPS = {
+    "<": ["<=", ">"], "<=": ["<", ">="], ">": [">=", "<"], ">=": [">", "<="],
+    "==": ["!="], "!=": ["=="], "+": ["-"], "-": ["+"], "*": ["/"], "/": ["*"],
+    "//": ["/"], "%": ["//"], "+=": ["-="], "-=": ["+="], "*=": ["/="], "//=": ["*="],
+    "<<": [">>"], ">>": ["<<"], "&": ["|"], "|": ["&"],
+}
+RISKY = {"*", "/", "//", "in", "not", "is"}
+NAME_SWAPS = {"and": ["or"], "or": ["and"], "True": ["False"], "False": ["True"],
+              "min": ["max"], "max": ["min"]}
+
+
+# --------------------------------------------------------------------- discovery
+
+def find_package() -> Path:
+    candidates = [p for p in sorted(Path(".").iterdir())
+                  if p.is_dir() and p.name not in SKIP_DIRS and not p.name.startswith(".")
+                  and (p / "__init__.py").exists()]
+    if not candidates:
+        sys.exit("mutants: no package folder (a folder with __init__.py) found here")
+    return candidates[0]
+
+
+def function_spans(tree: ast.AST) -> list[tuple[int, int, str]]:
+    spans = []
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = prefix + child.name
+                body_start = child.body[0].lineno if child.body else child.lineno
+                if (child.body and isinstance(child.body[0], ast.Expr)
+                        and isinstance(getattr(child.body[0], "value", None), ast.Constant)
+                        and len(child.body) > 1):
+                    body_start = child.body[1].lineno  # skip the docstring too
+                spans.append((body_start, child.end_lineno, name))
+                visit(child, name + ".")
+            elif isinstance(child, ast.ClassDef):
+                visit(child, prefix + child.name + ".")
+            else:
+                visit(child, prefix)
+
+    visit(tree, "")
+    return spans
+
+
+def function_at(spans, line):
+    best = None
+    for first, last, name in spans:
+        if first <= line <= last and (best is None or first >= best[0]):
+            best = (first, last, name)
+    return best[2] if best else ""
+
+
+def generate(package: Path) -> list[dict]:
+    """All mutants that still compile, inside functions."""
+    mutants = []
+    for path in sorted(package.rglob("*.py")):
+        text = path.read_text()
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        spans = function_spans(tree)
+        lines = text.splitlines(keepends=True)
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line))
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except (tokenize.TokenError, IndentationError):
+            continue
+        for i, tok in enumerate(tokens):
+            line, col = tok.start
+            function = function_at(spans, line)
+            if not function or tok.start[0] != tok.end[0]:
+                continue
+            start = offsets[line - 1] + col
+            end = start + len(tok.string)
+            nxt = tokens[i + 1].string if i + 1 < len(tokens) else ""
+            prev = tokens[i - 1].string if i > 0 else ""
+            options = []
+            if tok.type == tokenize.OP and tok.string in OP_SWAPS:
+                options = [(start, end, r) for r in OP_SWAPS[tok.string]]
+            elif tok.type == tokenize.NAME:
+                s = tok.string
+                if s in NAME_SWAPS:
+                    options = [(start, end, r) for r in NAME_SWAPS[s]]
+                elif s == "is" and nxt == "not":
+                    options = [(start, tokens[i + 1].end[1] + offsets[line - 1], "is")]
+                elif s == "is":
+                    options = [(start, end, "is not")]
+                elif s == "in" and prev == "not":
+                    pass  # handled at "not"
+                elif s == "in":
+                    options = [(start, end, "not in")]
+                elif s == "not" and nxt == "in":
+                    options = [(start, tokens[i + 1].end[1] + offsets[line - 1], "in")]
+                elif s == "not" and prev != "is":
+                    options = [(start, tokens[i + 1].start[1] + offsets[line - 1], "")]
+            elif (tok.type == tokenize.NUMBER and tok.string.isdigit()
+                    and not (prev == "=" and i >= 2 and tokens[i - 2].string == "stacklevel")):
+                value = int(tok.string)
+                options = [(start, end, str(value + 1))]
+                if value > 0:
+                    options.append((start, end, str(value - 1)))
+            risky = tok.string in RISKY
+            for s, e, replacement in options:
+                if risky:
+                    new = text[:s] + replacement + text[e:]
+                    try:
+                        compile(new, str(path), "exec")
+                    except SyntaxError:
+                        continue
+                original = text[s:e]
+                key = hashlib.sha1(f"{path}:{s}:{e}:{replacement}:{text}".encode()).hexdigest()[:12]
+                mutants.append({"id": key, "file": str(path), "line": line, "function": function,
+                                "start": s, "end": e, "original": original, "replacement": replacement,
+                                "code": lines[line - 1].strip()[:90]})
+    return mutants
+
+
+# --------------------------------------------------------------------- running
+
+def run_tests_in_child(workdir: str, trace_package: str = "", trace_out: str = "") -> int:
+    """Fork a child that runs the existing tests in workdir; return the pid."""
+    pid = os.fork()
+    if pid:
+        return pid
+    try:
+        os.chdir(workdir)
+        sys.path.insert(0, workdir)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        import pytest
+        args = ["-x", "-q", "-p", "no:cacheprovider", "tests"]
+        if trace_package:
+            args = args[1:]  # tracing can upset a test (e.g. object counts): run them all anyway
+            covered = set()
+            root = os.path.realpath(os.path.join(workdir, trace_package)) + os.sep
+
+            def record(filename, line):
+                real = os.path.realpath(filename)
+                if real.startswith(root):
+                    covered.add(f"{os.path.relpath(real, workdir)}:{line}")
+
+            monitoring = getattr(sys, "monitoring", None)
+            if monitoring:  # Python 3.12+: each line reported once, almost free
+                tool = monitoring.COVERAGE_ID
+
+                def on_line(code, line):
+                    record(code.co_filename, line)
+                    return monitoring.DISABLE
+                monitoring.use_tool_id(tool, "mutants")
+                monitoring.register_callback(tool, monitoring.events.LINE, on_line)
+                monitoring.set_events(tool, monitoring.events.LINE)
+            else:  # older Python: slower line tracing
+                def tracer(frame, event, arg):
+                    if not os.path.realpath(frame.f_code.co_filename).startswith(root):
+                        return None
+
+                    def local(f, e, a):
+                        if e == "line":
+                            record(f.f_code.co_filename, f.f_lineno)
+                        return local
+                    return local
+                sys.settrace(tracer)
+            pytest.main(args)
+            sys.settrace(None)
+            with open(trace_out, "w") as handle:
+                json.dump(sorted(covered), handle)
+            code = 0
+        else:
+            code = pytest.main(args)
+        os._exit(int(code))
+    except BaseException:
+        os._exit(99)
+
+
+def wait(pid: int, timeout: float) -> int | None:
+    """Exit code of pid, or None if it had to be killed for taking too long."""
+    deadline = time.time() + timeout
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+        if time.time() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return None
+        time.sleep(0.01)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--help", action="store_true")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--time", type=float, default=80)
+    parser.add_argument("--top", type=int, default=20)
+    parser.add_argument("--json", action="store_true")
+    args, _ = parser.parse_known_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    if not Path("tests").is_dir():
+        print("mutants: no tests/ folder here; run it from the project folder")
+        return 1
+    started = time.time()
+    sys.dont_write_bytecode = True
+    import pytest  # noqa: F401  (loaded once; every forked test run reuses it)
+
+    package = find_package()
+    all_mutants = generate(package)
+    target = args.target.lower()
+    mutants = [m for m in all_mutants
+               if not target or target in m["file"].lower() or target in m["function"].lower()]
+
+    cache = {}
+    if CACHE.exists():
+        try:
+            cache = json.loads(CACHE.read_text())
+        except ValueError:
+            cache = {}
+    results = cache.setdefault("results", {})
+
+    workers = max(1, min(4, os.cpu_count() or 1))
+    tmp = Path(tempfile.mkdtemp(prefix="mutants-"))
+    try:
+        dirs = []
+        for n in range(workers):
+            d = tmp / f"w{n}"
+            d.mkdir()
+            shutil.copytree(package, d / package.name, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree("tests", d / "tests", ignore=shutil.ignore_patterns("__pycache__"))
+            dirs.append(str(d))
+
+        # 1. Baseline run with line tracing: how long the tests take, which lines they run.
+        if "covered" not in cache or cache.get("package_hash") != _hash_package(package):
+            t0 = time.time()
+            if wait(run_tests_in_child(dirs[0]), 30) != 0:
+                print("mutants: the existing tests do not pass here, so mutants cannot be judged")
+                return 1
+            cache["baseline_seconds"] = round(time.time() - t0, 2)
+            trace_file = str(tmp / "covered.json")
+            wait(run_tests_in_child(dirs[0], package.name, trace_file), 30)
+            if not Path(trace_file).exists():
+                print("mutants: could not record which lines the existing tests run")
+                return 1
+            cache["covered"] = json.loads(Path(trace_file).read_text())
+            cache["package_hash"] = _hash_package(package)
+            cache["results"] = results = {}
+        covered = set(cache["covered"])
+        per_test_timeout = max(5.0, 3 * cache.get("baseline_seconds", 2) + 2)
+
+        # 2. Mutants on lines no test runs survive without running anything.
+        todo = []
+        for m in mutants:
+            if m["id"] in results:
+                continue
+            if f"{m['file']}:{m['line']}" not in covered:
+                results[m["id"]] = "uncovered"
+            else:
+                todo.append(m)
+
+        # 3. Run the rest, spread across functions, until the time budget is used.
+        by_function = {}
+        for m in todo:
+            by_function.setdefault((m["file"], m["function"]), []).append(m)
+        groups = list(by_function.values())
+        random.Random(0).shuffle(groups)
+        for g in groups:
+            random.Random(1).shuffle(g)
+        order = []
+        while any(groups):
+            for g in groups:
+                if g:
+                    order.append(g.pop())
+        budget_end = started + args.time
+        running = {}  # pid -> (mutant, worker index, start time, original text)
+        free = list(range(workers))
+        queue = list(order)
+        while queue or running:
+            while queue and free and time.time() < budget_end:
+                m = queue.pop(0)
+                w = free.pop()
+                path = Path(dirs[w]) / m["file"]
+                text = path.read_text()
+                path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
+                pid = run_tests_in_child(dirs[w])
+                running[pid] = (m, w, time.time(), text)
+            if not running:
+                break
+            for pid in list(running):
+                m, w, t0, text = running[pid]
+                done, status = os.waitpid(pid, os.WNOHANG)
+                timed_out = not done and time.time() - t0 > per_test_timeout
+                if timed_out:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                if done or timed_out:
+                    code = None if timed_out else os.waitstatus_to_exitcode(status)
+                    results[m["id"]] = "survived" if code == 0 else "killed"
+                    (Path(dirs[w]) / m["file"]).write_text(text)
+                    free.append(w)
+                    del running[pid]
+            time.sleep(0.005)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            CACHE.write_text(json.dumps(cache))
+        except OSError:
+            pass
+
+    report(mutants, results, args, time.time() - started)
+    return 0
+
+
+def _hash_package(package: Path) -> str:
+    h = hashlib.sha1()
+    for path in sorted(package.rglob("*.py")):
+        h.update(str(path).encode())
+        h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def report(mutants, results, args, seconds):
+    tested = [m for m in mutants if m["id"] in results]
+    survived = [m for m in tested if results[m["id"]] in ("survived", "uncovered")]
+    killed = sum(1 for m in tested if results[m["id"]] == "killed")
+    uncovered = sum(1 for m in tested if results[m["id"]] == "uncovered")
+    functions = {}
+    for m in mutants:
+        f = functions.setdefault((m["file"], m["function"]), {"tested": 0, "survived": []})
+        if m["id"] in results:
+            f["tested"] += 1
+            if results[m["id"]] != "killed":
+                f["survived"].append(m)
+    ranked = sorted(((k, v) for k, v in functions.items() if v["survived"]),
+                    key=lambda kv: (-len({m["line"] for m in kv[1]["survived"]}),
+                                    -len(kv[1]["survived"]), kv[0]))
+    if args.json:
+        print(json.dumps({
+            "mutants": len(mutants), "tested": len(tested), "killed": killed,
+            "survived": len(survived), "not_run_by_tests": uncovered, "seconds": round(seconds, 1),
+            "functions": [{"file": f, "function": fn, "tested": v["tested"],
+                           "survived": [{"line": m["line"], "change": f'{m["original"]} -> {m["replacement"] or "(removed)"}',
+                                         "code": m["code"], "status": results[m["id"]]} for m in v["survived"][:5]]}
+                          for (f, fn), v in ranked[:args.top]]}, indent=1))
+        return
+    score = f"{killed / len(tested):.0%}" if tested else "n/a"
+    print(f"{len(mutants)} mutants, {len(tested)} judged so far ({len(mutants) - len(tested)} left: run again "
+          f"to test more), {killed} caught by existing tests (mutation score {score}), "
+          f"{len(survived)} NOT caught ({uncovered} on lines no test runs). {seconds:.0f}s.")
+    if not ranked:
+        print("No surviving mutants found yet.")
+        return
+    print(f"Functions with the most uncaught mutants (top {min(args.top, len(ranked))} of {len(ranked)}):")
+    for (f, fn), v in ranked[:args.top]:
+        print(f"\n{f} {fn}: {len(v['survived'])} of {v['tested']} not caught")
+        seen = set()
+        for m in sorted(v["survived"], key=lambda m: m["line"]):
+            if len(seen) >= 3:
+                break
+            if m["line"] in seen:
+                continue
+            seen.add(m["line"])
+            note = " (no test runs this line)" if results[m["id"]] == "uncovered" else ""
+            print(f"  L{m['line']}: {m['original']} -> {m['replacement'] or '(removed)'}{note}   | {m['code']}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
