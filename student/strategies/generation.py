@@ -1,3 +1,4 @@
+from student.strategies.cache_api_generation import generate_cache_api_candidates
 
 """Generate safe, strategy-specific candidate pytest source."""
 
@@ -808,6 +809,7 @@ def generate_candidate_tests(plan, max_candidates=50):
         + _expiration_boundary_candidates(plan)
         + _sorted_collection_candidates(plan)
         + _sorted_key_collection_candidates(plan)
+        + generate_cache_api_candidates(plan, _make_candidate)
     ):
         if len(candidates) >= max_candidates:
             break
