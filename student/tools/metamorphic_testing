@@ -82,6 +82,29 @@ def inspect_file(path):
             and not item.name.startswith("_")
         }
 
+        # Python mapping methods are public behavior despite their dunder names.
+        # This is only a suggestion; documentation must confirm the contract.
+        if "__setitem__" in {m.name for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))} and "__getitem__" in {m.name for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))}:
+            mapping_methods = {
+                m.name: m for m in node.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            results.append({
+                "class": node.name,
+                "relationship": "mapping_set_get_consistency",
+                "operations": ["__setitem__", "__getitem__"],
+                "description": (
+                    "Setting a key and reading it back may return the stored value "
+                    "for a documented mutable mapping."
+                ),
+                "evidence": "method_names",
+                "requires_spec_validation": True,
+                "lines": [
+                    mapping_methods["__setitem__"].lineno,
+                    mapping_methods["__getitem__"].lineno,
+                ],
+            })
+
         for relationship in RELATIONSHIPS:
             first_matches = sorted(
                 set(methods) & relationship["first"]

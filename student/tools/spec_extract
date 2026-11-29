@@ -68,7 +68,7 @@ def inspect_file(path):
                 )
                 and (
                     not method.name.startswith("_")
-                    or method.name == "__init__"
+                    or method.name in {"__init__", "__getitem__", "__setitem__"}
                 )
             ]
 

@@ -231,6 +231,8 @@ def analyze_source(source):
 
         def __init__(self):
             self.class_depth = 0
+            self.class_names = []
+            self.class_nodes = []
             self.function_depth = 0
 
         def visit_FunctionDef(self, node):
@@ -240,6 +242,18 @@ def analyze_source(source):
 
             patterns = analyzer.patterns
             all_patterns.update(patterns)
+
+            owner = self.class_nodes[-1] if (
+                self.class_nodes and self.function_depth == 0
+            ) else None
+            constructor = next(
+                (
+                    method for method in owner.body
+                    if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and method.name == "__init__"
+                ),
+                None,
+            ) if owner is not None else None
 
             results.append({
                 "function": node.name,
@@ -259,8 +273,24 @@ def analyze_source(source):
                     if node.returns else None
                 ),
                 "signature": ast.unparse(node.args),
+                "class_bases": (
+                    [ast.unparse(base) for base in owner.bases]
+                    if owner is not None else []
+                ),
+                "class_docstring": (
+                    ast.get_docstring(owner) if owner is not None else None
+                ),
+                "constructor_parameters": (
+                    _parameter_metadata(constructor)
+                    if constructor is not None else []
+                ),
                 "is_method": (
-                    self.class_depth > 0 or self.function_depth > 0
+                    bool(self.class_names) and self.function_depth == 0
+                ),
+                "class_name": (
+                    self.class_names[-1]
+                    if self.class_names and self.function_depth == 0
+                    else None
                 ),
             })
 
@@ -277,8 +307,12 @@ def analyze_source(source):
 
         def visit_ClassDef(self, node):
             self.class_depth += 1
+            self.class_names.append(node.name)
+            self.class_nodes.append(node)
             for statement in node.body:
                 self.visit(statement)
+            self.class_names.pop()
+            self.class_nodes.pop()
             self.class_depth -= 1
 
     ModuleFunctionFinder().visit(tree)

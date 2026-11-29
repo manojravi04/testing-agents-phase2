@@ -293,6 +293,10 @@ def build_test_plan(analysis, documented_features=None):
             "parameters",
             "return_annotation",
             "is_method",
+            "class_name",
+            "class_bases",
+            "class_docstring",
+            "constructor_parameters",
         ):
             if metadata_key in function:
                 item[metadata_key] = function[metadata_key]

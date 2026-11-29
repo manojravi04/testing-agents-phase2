@@ -217,29 +217,35 @@ def _get_project_analysis(env, package):
                 file_data.get("boundaries", [])
             )
 
-    # Person B's metamorphic tool returns individual relationship records.
+    # Person B's metamorphic tool groups relationships by file.
     relations_by_operation = {}
 
-    for relation in metamorphic_analysis.get("results", []):
-        if not isinstance(relation, dict):
+    for file_data in metamorphic_analysis.get("results", []):
+        if not isinstance(file_data, dict):
             continue
 
-        file_path = relation.get("file")
-        operations = relation.get("operations", [])
+        file_path = file_data.get("file")
 
-        for operation in operations:
-            relations_by_operation.setdefault(
-                (file_path, operation), []
-            ).append(relation)
+        for relation in file_data.get("relationships", []):
+            if not isinstance(relation, dict):
+                continue
+
+            for operation in relation.get("operations", []):
+                relations_by_operation.setdefault(
+                    (file_path, relation.get("class"), operation), []
+                ).append(relation)
 
     # Attach available evidence to each analyzed function.
     for function in analyses:
         filename = function.get("file")
         name = function.get("function")
 
-        function["specification_evidence"] = documented.get(
-            (filename, name), []
-        )
+        raw_specifications = documented.get((filename, name), [])
+        function["specification_evidence"] = [
+            spec for spec in raw_specifications
+            if not spec.get("class")
+            or spec.get("class") == function.get("class_name")
+        ]
 
         # Match source comparisons to the function's line range.
         start_line = function.get("line", 0)
@@ -260,7 +266,9 @@ def _get_project_analysis(env, package):
         ]
 
         function["metamorphic_suggestions"] = (
-            relations_by_operation.get((filename, name), [])
+            relations_by_operation.get(
+                (filename, function.get("class_name"), name), []
+            )
         )
 
         mutation_survivors = []
@@ -292,17 +300,32 @@ def _get_project_analysis(env, package):
 
     plan = build_test_plan({"valid_python": True, "functions": analyses})
 
-    # Preserve mutation findings when the strategy planner builds its plan.
+    # Preserve evidence collected by the analysis tools.
+    evidence_fields = (
+        "specification_evidence",
+        "source_boundary_candidates",
+        "metamorphic_suggestions",
+        "mutation_survivors",
+    )
+
     for item in plan:
         for function in analyses:
             if (
                 item.get("function") == function.get("function")
                 and item.get("file") == function.get("file")
+                and item.get("class_name") == function.get("class_name")
             ):
-                item["mutation_survivors"] = function.get(
-                    "mutation_survivors", []
-                )
+                for field in evidence_fields:
+                    item[field] = function.get(field, [])
                 break
+
+    print(
+        "Analysis evidence: "
+        f"{sum(bool(item.get('specification_evidence')) for item in plan)} documented APIs, "
+        f"{sum(len(item.get('source_boundary_candidates', [])) for item in plan)} source boundaries, "
+        f"{sum(len(item.get('metamorphic_suggestions', [])) for item in plan)} metamorphic suggestions; "
+        f"{sum(len(item.get('generation_workflows', [])) for item in plan)} ready workflows."
+    )
 
     return plan
 

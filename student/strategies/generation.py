@@ -243,6 +243,166 @@ def test_{function}_monotonicity(value):
     return candidates
 
 
+def _class_mapping_candidates(plan):
+    '''Generate conservative mapping tests from documented cache APIs.
+
+    A method-name match alone is not enough. Require a cache/mapping class
+    contract, a supported constructor, and a separately discovered set/get
+    relationship. Source comparisons alone are not treated as a specification.
+    '''
+    groups = {}
+    for item in plan:
+        if not item.get("is_method") or not item.get("class_name"):
+            continue
+        key = (item.get("module"), item.get("class_name"))
+        groups.setdefault(key, []).append(item)
+
+    generated = []
+    for (module, cls), methods in groups.items():
+        if not isinstance(module, str) or not re.fullmatch(
+            r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", module
+        ):
+            continue
+        if not isinstance(cls, str) or not re.fullmatch(
+            r"[A-Za-z]\w*", cls
+        ):
+            continue
+
+        names = {method.get("function") for method in methods}
+        if not {"__getitem__", "__setitem__"}.issubset(names):
+            continue
+
+        sample = next(
+            (method for method in methods
+             if method.get("function") == "__setitem__"),
+            methods[0],
+        )
+        doc = (sample.get("class_docstring") or "").lower()
+        bases = sample.get("class_bases") or []
+        # Documentation and public class inheritance constrain the mapping
+        # protocol assumption. Do not emit tests for arbitrary dunder pairs.
+        if not (
+            "mutable mapping" in doc
+            or ("cache" in doc and any(
+                base.rsplit(".", 1)[-1] in {"Cache", "MutableMapping"}
+                for base in bases
+            ))
+        ):
+            continue
+
+        parameters = sample.get("constructor_parameters") or []
+        positional = [p for p in parameters if p.get("name") != "self"]
+        if not positional or positional[0].get("name") != "maxsize":
+            continue
+        if any(
+            p.get("name") != "maxsize" and not p.get("has_default")
+            for p in positional
+        ):
+            continue
+
+        if not any(
+            suggestion.get("relationship") == "mapping_set_get_consistency"
+            and suggestion.get("class") == cls
+            and set(suggestion.get("operations", [])) == {
+                "__setitem__", "__getitem__"
+            }
+            for method in methods
+            for suggestion in method.get("metamorphic_suggestions", [])
+        ):
+            continue
+
+        source = f'''import pytest
+from {module} import {cls}
+
+
+@pytest.mark.parametrize("capacity", [1, 2, 3])
+def test_{cls}_mapping_roundtrip_at_capacity(capacity):
+    cache = {cls}(maxsize=capacity)
+    for index in range(capacity):
+        key = "key" + str(index)
+        cache[key] = index
+        assert cache[key] == index
+    assert len(cache) == capacity
+    cache["key0"] = 100
+    assert cache["key0"] == 100
+    assert len(cache) == capacity
+
+
+@pytest.mark.parametrize("capacity", [1, 2, 3])
+def test_{cls}_capacity_when_adding_another_key(capacity):
+    cache = {cls}(maxsize=capacity)
+    for index in range(capacity):
+        cache["key" + str(index)] = index
+    cache["new-key"] = 999
+    assert len(cache) == capacity
+    assert cache["new-key"] == 999
+'''
+        generated.append(_make_candidate(
+            cls, "class_mapping_boundary_metamorphic", source
+        ))
+
+        # Only generate policy-specific assertions for recognizable public
+        # cache contracts. Avoid guessing tie-breaking behavior or using
+        # private frequency/ordering counters.
+        policy = None
+        if cls == "LRUCache" and "least recently used" in doc:
+            policy = "lru"
+        elif cls == "LFUCache" and "least frequently used" in doc:
+            policy = "lfu"
+        elif cls == "FIFOCache" and "first in first out" in doc:
+            policy = "fifo"
+
+        if policy == "lru":
+            policy_source = f'''from {module} import {cls}
+
+
+def test_{cls}_access_changes_eviction_priority():
+    cache = {cls}(maxsize=3)
+    cache["old"] = 1
+    cache["middle"] = 2
+    cache["recent"] = 3
+    assert cache["old"] == 1
+    cache["new"] = 4
+    assert set(cache) == {{"old", "recent", "new"}}
+'''
+        elif policy == "lfu":
+            policy_source = f'''from {module} import {cls}
+
+
+def test_{cls}_strictly_least_used_item_is_evicted():
+    cache = {cls}(maxsize=3)
+    cache["hot"] = 1
+    cache["warm"] = 2
+    cache["cold"] = 3
+    for _ in range(3):
+        assert cache["hot"] == 1
+    assert cache["warm"] == 2
+    cache["new"] = 4
+    assert set(cache) == {{"hot", "warm", "new"}}
+'''
+        elif policy == "fifo":
+            policy_source = f'''from {module} import {cls}
+
+
+def test_{cls}_reading_does_not_change_insertion_order():
+    cache = {cls}(maxsize=3)
+    cache["old"] = 1
+    cache["middle"] = 2
+    cache["recent"] = 3
+    assert cache["old"] == 1
+    cache["new"] = 4
+    assert set(cache) == {{"middle", "recent", "new"}}
+'''
+        else:
+            policy_source = None
+
+        if policy_source:
+            generated.append(_make_candidate(
+                cls, f"class_{policy}_eviction", policy_source
+            ))
+    return generated
+
+
 def generate_candidate_tests(plan, max_candidates=50):
     """Dispatch selected workflows and return deduplicated test sources."""
     if type(max_candidates) is not int or max_candidates <= 0:
@@ -253,6 +413,18 @@ def generate_candidate_tests(plan, max_candidates=50):
 
     candidates = []
     seen = set()
+
+    # Class-aware generation runs separately from the existing function-only
+    # path so that importing a method as a module-level function stays banned.
+    for candidate in _class_mapping_candidates(plan):
+        if len(candidates) >= max_candidates:
+            break
+        valid, problems = validate_test_source(candidate["source"])
+        if valid and candidate["digest"] not in seen:
+            seen.add(candidate["digest"])
+            candidates.append(candidate)
+        elif not valid:
+            print("Rejected class candidate: " + "; ".join(problems))
 
     for item in plan:
         if len(candidates) >= max_candidates:
