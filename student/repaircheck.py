@@ -179,8 +179,14 @@ def main():
         except OSError:
             pass
 
-    done = len(state.get("tried", [])) >= len(candidates) or not state.get("failing")
-    print(json.dumps({"done": done, "tried": len(state.get("tried", [])), "candidates": len(candidates),
+    tried_ids = set(state.get("tried", []))
+    done = len(tried_ids) >= len(candidates) or not state.get("failing")
+    # All mutants on lines the existing tests do not check have been tried (the rest are
+    # mutants the analysis has not judged yet): enough to decide when time runs short.
+    known_done = all(m["id"] in tried_ids for m in candidates
+                     if results.get(m["id"]) in ("survived", "uncovered"))
+    print(json.dumps({"done": done, "known_done": known_done or done,
+                      "tried": len(tried_ids), "candidates": len(candidates),
                       "failing": state.get("failing", []),
                       "repairable": state.get("repairable", {})}))
 

@@ -24,7 +24,7 @@ TEST_SUITE_TIMEOUT_SECONDS = 110
 MAX_PROJECT_TOKENS = 400_000
 
 # Mutation analysis: calls of `mutants` (about 85 s each) until all mutants are judged.
-MUTANTS_MAX_CALLS = 4
+MUTANTS_MAX_CALLS = 10   # slow machines need more calls to judge every mutant
 
 # Failing-test check: at most this many failing tests are reviewed by the model,
 # each in its own short conversation, while at least VERIFY_MIN_TOKENS are left.
@@ -42,7 +42,7 @@ FOCUS_VERIFY_PER_FILE = 0   # model review of failing tests; the repair check re
 # Repair check (repaircheck.py): a failing new test is kept only if one small change on a
 # line the existing tests do not check makes it pass. Others are dropped as false alarms.
 USE_REPAIR_CHECK = True
-REPAIR_MAX_CALLS = 6
+REPAIR_MAX_CALLS = 15
 # Ablation for the report: False = same loop, but functions are taken in source order
 # and the prompt gets no mutation-analysis lines (shows what the mutation guidance adds).
 FOCUS_USE_MUTANTS = True
@@ -1592,9 +1592,14 @@ def _repair_check(env, task):
     if not data or data.get("error"):
         print(f"Repair check: skipped ({(data or {}).get('error', 'no result')})")
         return False
-    if not data.get("done"):
+    if not data.get("done") and not data.get("known_done"):
         print("Repair check: not finished in time; keeping all failing tests.")
+        REPAIR_LOG.update({"finished": False, "tried": data.get("tried"),
+                           "candidates": data.get("candidates")})
+        _save_repair_log(task)
         return False
+    if not data.get("done"):
+        print("Repair check: unjudged mutants left, but every known one was tried; deciding now.")
     failing = data.get("failing", [])
     repairable = data.get("repairable", {})
     drop = {}
@@ -1609,9 +1614,15 @@ def _repair_check(env, task):
                                 + " ".join(shlex.quote(n) for n in sorted(names))})
     dropped = sum(len(n) for n in drop.values())
     REPAIR_LOG.update({"failing": len(failing), "repairable": len(repairable), "dropped": dropped,
-                       "repairs": repairable})
+                       "finished": bool(data.get("done")), "tried": data.get("tried"),
+                       "candidates": data.get("candidates"), "repairs": repairable})
     print(f"Repair check: {len(failing)} failing tests, {len(repairable)} explained by a small "
           f"code change (kept), {dropped} not explained (dropped)")
+    _save_repair_log(task)
+    return dropped > 0
+
+
+def _save_repair_log(task):
     try:
         trajectory = Path(task.trajectory_path)
         log = json.loads(trajectory.read_text()) if trajectory.exists() else {}
@@ -1619,7 +1630,6 @@ def _repair_check(env, task):
         trajectory.write_text(json.dumps(log, indent=1))
     except Exception:
         pass
-    return dropped > 0
 
 
 def _run_postcheck(env, task):
