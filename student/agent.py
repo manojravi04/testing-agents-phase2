@@ -31,6 +31,19 @@ MUTANTS_MAX_CALLS = 4
 VERIFY_MAX_TESTS = 12
 VERIFY_MIN_TOKENS = 7_000
 VERIFY_MAX_COMPLETION = 3_000
+
+# Focused loop (v4): instead of one long conversation, one short fresh conversation
+# per function, chosen by mutation analysis. False restores the original agent loop.
+USE_FOCUSED_LOOP = True
+FOCUS_MAX_TARGETS = 60
+FOCUS_MIN_TOKENS = 12_000        # stop starting new functions below this
+FOCUS_MAX_COMPLETION = 4_000
+FOCUS_VERIFY_PER_FILE = 4
+CRASH_ERRORS = {
+    "TypeError", "AttributeError", "NameError", "UnboundLocalError", "ImportError",
+    "ModuleNotFoundError", "SyntaxError", "IndentationError", "RecursionError",
+    "FixtureLookupError", "PostcheckTimeout", "SetupError",
+}
 TOKEN_BUDGET_RESERVE = 70_000  # leaves room for _verify_failing_tests
 MAX_TEST_OUTPUT_CHARS = 20000
 
@@ -1150,19 +1163,23 @@ def solve(task, model, env) -> None:
     )
 
     try:
-        agent.run(
-            project=task.project,
-            package=task.package,
-            summary=task.summary,
-            new_tests_dir=task.new_tests_dir,
-            max_tests=effective_max_tests,
-            tools=task.tools,
-        )
+        if USE_FOCUSED_LOOP:
+            _focused_loop(model, env, task)
+        else:
+            agent.run(
+                project=task.project,
+                package=task.package,
+                summary=task.summary,
+                new_tests_dir=task.new_tests_dir,
+                max_tests=effective_max_tests,
+                tools=task.tools,
+            )
 
     finally:
         try:
             _run_postcheck(env, task)
-            if _verify_failing_tests(model, env, task):
+            # The focused loop already reviewed each file's failing tests.
+            if not USE_FOCUSED_LOOP and _verify_failing_tests(model, env, task):
                 _run_postcheck(env, task)
 
         except Exception as error:
@@ -1261,13 +1278,14 @@ def _ask_verdict(model, prompt):
     return _verdict(commands) or _verdict(str(reply.get("content", "")))
 
 
-def _verify_failing_tests(model, env, task):
+def _verify_failing_tests(model, env, task, target=None, limit=VERIFY_MAX_TESTS):
     """False-alarm check: ask the model, in a short fresh conversation per test, whether
     each failing test's expected values follow from the documentation. Drop the ones
     that do not. Returns True if any test was dropped."""
     script = Path(__file__).resolve().parent / "postcheck.py"
     quoted = shlex.quote(str(script))
-    result = env.execute({"command": f"python {quoted} --failing {shlex.quote(str(task.new_tests_dir))}"})
+    target = str(target or task.new_tests_dir)
+    result = env.execute({"command": f"python {quoted} --failing {shlex.quote(target)}"})
     try:
         failing = json.loads(result.get("output", "").strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -1278,7 +1296,7 @@ def _verify_failing_tests(model, env, task):
         return False
 
     kept, dropped, unsure = 0, 0, 0
-    for test in failing[:VERIFY_MAX_TESTS]:
+    for test in failing[:limit]:
         if getattr(model, "tokens_left", VERIFY_MIN_TOKENS) < VERIFY_MIN_TOKENS:
             print("Failing-test check: token budget used up; keeping the rest.")
             break
@@ -1310,6 +1328,218 @@ def _verify_failing_tests(model, env, task):
     print(f"Failing-test check: {len(failing)} failing, kept {kept}, dropped {dropped}, "
           f"no verdict {unsure} (kept)")
     return dropped > 0
+
+
+FOCUS_SYSTEM = """You are a software tester. You write pytest tests for one function of a Python project.
+You reply with exactly one bash tool call that writes the complete test file, in this form:
+cat > PATH << 'EOF'
+...the whole test file...
+EOF"""
+
+FOCUS_TEMPLATE = """# Project: {project}
+{summary}
+
+## Function under test: `{qualname}` in `{file}`
+Its code is shown below. The code may contain bugs: the docstring and the documentation are the
+specification, never the code's current behaviour.
+```python
+{class_info}
+
+{source}
+```
+{mutants}{boundaries}
+## Documentation
+{docs}
+
+## How the existing tests use this class
+```python
+{example}
+```
+
+## Write the tests
+- Write 4 to 8 small, independent test functions (`def test_...():` with plain `assert`). Each checks
+  one documented promise of `{qualname}`. Focus on the unchecked lines above: edge cases, boundaries
+  (empty, 0, 1, exactly at a limit, just past it), and the state after several operations.
+- Import the project directly (`import {package}` or `from {package} import ...`). No relative imports,
+  no `os`, `sys`, `inspect`, `pathlib` or `open()`. Never use the real clock (`time.sleep`, `time.time`):
+  if the class takes a timer, pass a fake one as the existing tests do.
+- Every expected value must follow from the docstring or the documentation. When it needs counting or
+  arithmetic, work it out step by step in a comment above the assert. If you are not sure what the
+  documentation promises, leave that test out: a wrong test costs more than a missing one.
+- Do not call private names (starting with `_`) or check private attributes. If the function under
+  test is private, test it through the public methods that use it (for example `add`, `update` or
+  item access), with enough data to reach the unchecked lines.
+
+Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
+
+REPAIR_TEMPLATE = """{prompt}
+
+## Your previous file did not run because of a mistake in the test (not a bug in the project)
+```
+{error}
+```
+Previous file:
+```python
+{code}
+```
+Write the corrected complete file. Fix the mistake (wrong import, wrong argument, wrong API use).
+Keep expected values that follow from the documentation; never change an expected value just to
+match the current output."""
+
+
+def _extract_code(reply=None, error=None):
+    """The test file from a heredoc in the tool call, or from a code block in the text."""
+    texts = []
+    if reply is not None:
+        texts += [str(a.get("command", "")) for a in reply.get("extra", {}).get("actions", [])]
+        texts.append(str(reply.get("content", "") or ""))
+    if error is not None:
+        for message in getattr(error, "messages", []) or []:
+            response = (message.get("extra", {}) or {}).get("response", {}) or {}
+            for choice in response.get("choices", []):
+                texts.append(str(choice.get("message", {}).get("content", "") or ""))
+    for text in texts:
+        match = re.search(r"<<\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n\1\s*$", text, re.S | re.M)
+        if match:
+            return match.group(2)
+    for text in texts:
+        blocks = re.findall(r"```(?:python)?\n(.*?)```", text, re.S)
+        if blocks:
+            return max(blocks, key=len)
+    return None
+
+
+def _ask_for_tests(model, prompt):
+    messages = [{"role": "system", "content": FOCUS_SYSTEM},
+                {"role": "user", "content": prompt}]
+    try:
+        reply = model.query(messages, max_tokens=FOCUS_MAX_COMPLETION)
+    except LimitsExceeded:
+        raise
+    except Exception as error:  # FormatError: answered without the tool; try the text
+        return _extract_code(error=error)
+    return _extract_code(reply=reply)
+
+
+def _write_file(env, path, content):
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    code = ("import base64, sys; from pathlib import Path; "
+            "Path(sys.argv[1]).write_bytes(base64.b64decode(sys.argv[2]))")
+    env.execute({"command": f"python -c {shlex.quote(code)} {shlex.quote(path)} {encoded}"})
+
+
+def _json_from(env, command):
+    output = env.execute({"command": command}).get("output", "").strip()
+    for candidate in (output, output.splitlines()[-1] if output else ""):
+        try:
+            return json.loads(candidate)
+        except ValueError:
+            continue
+    return None
+
+
+def _focus_targets(env, task):
+    """Functions to test, least-tested first, from the mutation analysis cache."""
+    tool = Path(__file__).resolve().parent / "tools" / "mutants"
+    data = _json_from(env, f"python {shlex.quote(str(tool))} --target {shlex.quote(task.package)} "
+                           f"--time 1 --top {FOCUS_MAX_TARGETS} --json") or {}
+    # Functions nested inside a function (e.g. a decorator's wrapper) cannot be called
+    # directly: test the public function that contains them, with their mutants.
+    units = {}
+    for f in data.get("functions", []):
+        parts = f["function"].split(".")
+        unit = parts[0] if parts[0][:1].islower() else ".".join(parts[:2])
+        entry = units.setdefault((f["file"], unit), [])
+        entry.extend(f.get("survived", []) or [])
+    targets = []
+    for (file, unit), survivors in units.items():
+        uncovered = sum(1 for m in survivors if m.get("status") == "uncovered")
+        targets.append((-uncovered, -len({m.get("line") for m in survivors}), file, unit, survivors))
+    targets.sort(key=lambda t: t[:2])
+    return [{"file": t[2], "qualname": t[3], "survivors": t[4]} for t in targets]
+
+
+def _boundaries_for(env, file, source_lines):
+    tool = Path(__file__).resolve().parent / "tools" / "boundary_analysis"
+    data = _json_from(env, f"python {shlex.quote(str(tool))} {shlex.quote(file)}") or {}
+    found = []
+    for result in data.get("results", []):
+        for b in result.get("boundaries", []):
+            if b.get("line") in source_lines:
+                found.append(f"- line {b.get('line')}: `{b.get('expression')}` compared with "
+                             f"{b.get('boundary')} -> try {b.get('candidates')}")
+    return found[:8]
+
+
+def _focused_loop(model, env, task):
+    """One short conversation per function: write tests, run them, fix tests that crash,
+    then have each failing test checked against the documentation (_verify_failing_tests)."""
+    here = Path(__file__).resolve().parent
+    focus = shlex.quote(str(here / "focus.py"))
+    check = shlex.quote(str(here / "postcheck.py"))
+    log = []
+    targets = _focus_targets(env, task)
+    print(f"Focused loop: {len(targets)} functions with uncaught mutants")
+    for number, target in enumerate(targets, 1):
+        if getattr(model, "tokens_left", FOCUS_MIN_TOKENS) < FOCUS_MIN_TOKENS:
+            print("Focused loop: token budget nearly used; stopping.")
+            break
+        entry = {"function": target["qualname"]}
+        log.append(entry)
+        ctx = _json_from(env, f"python {focus} context {shlex.quote(task.package)} "
+                              f"{shlex.quote(target['file'])} {shlex.quote(target['qualname'])}")
+        if not ctx or not ctx.get("source"):
+            entry["skipped"] = "no source"
+            continue
+        start = next((m["line"] for m in target["survivors"]), 0)
+        span = set(range(start - 60, start + 60))
+        mutant_lines = []
+        for m in target["survivors"][:6]:
+            note = " (no existing test even runs this line)" if m.get("status") == "uncovered" else ""
+            mutant_lines.append(f"- line {m.get('line')}: `{m.get('code')}` - changing {m.get('change')} "
+                                f"is not detected by any existing test{note}")
+        mutants = ("\n## Lines the existing tests do not check (mutation analysis): likely bug sites\n"
+                   + "\n".join(mutant_lines) + "\n") if mutant_lines else ""
+        bounds = _boundaries_for(env, target["file"], span)
+        boundaries = ("\n## Boundary values found in this code\n" + "\n".join(bounds) + "\n") if bounds else ""
+        slug = re.sub(r"[^a-z0-9]+", "_", target["qualname"].lower()).strip("_")[:40]
+        path = f"{task.new_tests_dir}/test_focus_{number:02d}_{slug}.py"
+        prompt = FOCUS_TEMPLATE.format(
+            project=task.project, summary=task.summary, qualname=target["qualname"],
+            file=target["file"], class_info=ctx.get("class_info", ""), source=ctx["source"],
+            mutants=mutants, boundaries=boundaries, docs=ctx.get("docs") or "(no passages found)",
+            example=ctx.get("example") or "(none)", package=task.package, path=path)
+        try:
+            code = _ask_for_tests(model, prompt)
+            entry["written"] = bool(code)
+            if not code:
+                continue
+            _write_file(env, path, code)
+            result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
+            crashes = [t for t in result.get("failing", []) if t.get("error") in CRASH_ERRORS]
+            if result.get("broken") or crashes:
+                error = result.get("collection_error") or "\n\n".join(
+                    f"{t['name']}: {t['message']}" for t in crashes[:4])
+                entry["repaired"] = True
+                fixed = _ask_for_tests(model, REPAIR_TEMPLATE.format(
+                    prompt=prompt, error=error[:2500], code=code[:5000]))
+                if fixed:
+                    _write_file(env, path, fixed)
+                    result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
+            entry["tests"] = result.get("total", 0)
+            entry["failing"] = len(result.get("failing", []))
+            if result.get("failing") and not result.get("broken"):
+                _verify_failing_tests(model, env, task, target=path, limit=FOCUS_VERIFY_PER_FILE)
+        except LimitsExceeded:
+            print("Focused loop: token budget used up.")
+            break
+        print(f"Focused loop {number}/{len(targets)} {target['qualname']}: "
+              f"{entry.get('tests', 0)} tests, {entry.get('failing', 0)} failing; "
+              f"{getattr(model, 'tokens_left', '?')} tokens left")
+    try:
+        Path(task.trajectory_path).write_text(json.dumps({"focused_loop": log}, indent=1))
+    except Exception:
+        pass
 
 
 def _run_postcheck(env, task):

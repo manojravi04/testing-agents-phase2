@@ -242,6 +242,34 @@ def failing_tests(tests_dir):
     return found
 
 
+def check_file(test_file):
+    """Whether one test file loads, how many tests it has, and which fail (with why)."""
+    run = run_tests(test_file, reverse=False)
+    if run is None:
+        return {"timeout": True, "broken": False, "total": 0, "failing": []}
+    failing = [t for t in failing_from(run)]
+    return {"timeout": False, "broken": bool(run["broken_files"]),
+            "total": len(run["results"]), "failing": failing}
+
+
+def failing_from(run):
+    for nodeid, (outcome, error) in run["results"].items():
+        if outcome == "failed":
+            file, name = test_key(nodeid)
+            yield {"nodeid": nodeid, "file": file, "name": name, "error": error,
+                   "message": run.get("messages", {}).get(nodeid, error)}
+
+
+def collection_error(test_file):
+    """The error text pytest prints when a file cannot be loaded (for a repair prompt)."""
+    try:
+        out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                              "--co", test_file], capture_output=True, text=True, timeout=30)
+        return _short_failure(out.stdout + out.stderr)
+    except Exception as error:
+        return str(error)
+
+
 def docs_for(package, names):
     """Docstrings and signatures of the package's public objects whose names appear in NAMES."""
     import importlib
@@ -375,6 +403,11 @@ def main(tests_dir, package):
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--failing":
         print(json.dumps(failing_tests(sys.argv[2])))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--check":
+        result = check_file(sys.argv[2])
+        if result["broken"]:
+            result["collection_error"] = collection_error(sys.argv[2])
+        print(json.dumps(result))
     elif len(sys.argv) >= 3 and sys.argv[1] == "--docs":
         print(json.dumps(docs_for(sys.argv[2], sys.argv[3:])))
     elif len(sys.argv) >= 4 and sys.argv[1] == "--remove":
