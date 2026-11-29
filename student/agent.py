@@ -1069,11 +1069,13 @@ def solve(task, model, env) -> None:
     )
 
     try:
-        strategy_plan = _get_project_analysis(
-            env, task.package
-        )[:20]
+        # Keep full analysis available to deterministic generators. The first
+        # 20 entries only limit the context sent to the language model.
+        analysis_plan = _get_project_analysis(env, task.package)
+        strategy_plan = analysis_plan[:20]
 
     except Exception as error:
+        analysis_plan = []
         strategy_plan = []
         print(f"Strategy analysis warning: {error}")
 
@@ -1091,7 +1093,7 @@ def solve(task, model, env) -> None:
         candidate_limit = min(30, effective_max_tests)
 
         generated_candidates = generate_candidate_tests(
-            strategy_plan,
+            analysis_plan,
             max_candidates=candidate_limit,
         )
 

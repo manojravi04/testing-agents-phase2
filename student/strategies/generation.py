@@ -269,8 +269,27 @@ def _class_mapping_candidates(plan):
             continue
 
         names = {method.get("function") for method in methods}
-        if not {"__getitem__", "__setitem__"}.issubset(names):
+        if "__setitem__" not in names:
             continue
+
+        # A subclass may implement __setitem__ while inheriting
+        # __getitem__ from a documented mapping base class.
+        inherited_mapping = False
+        if "__getitem__" not in names:
+            bases = methods[0].get("class_bases") or []
+            for base in bases:
+                parent_name = base.rsplit(".", 1)[-1]
+                parent_methods = groups.get((module, parent_name), [])
+                parent_names = {m.get("function") for m in parent_methods}
+                if {"__getitem__", "__setitem__"}.issubset(parent_names) and any(
+                    relation.get("relationship") == "mapping_set_get_consistency"
+                    for parent_method in parent_methods
+                    for relation in parent_method.get("metamorphic_suggestions", [])
+                ):
+                    inherited_mapping = True
+                    break
+            if not inherited_mapping:
+                continue
 
         sample = next(
             (method for method in methods
@@ -300,7 +319,7 @@ def _class_mapping_candidates(plan):
         ):
             continue
 
-        if not any(
+        own_mapping = any(
             suggestion.get("relationship") == "mapping_set_get_consistency"
             and suggestion.get("class") == cls
             and set(suggestion.get("operations", [])) == {
@@ -308,7 +327,8 @@ def _class_mapping_candidates(plan):
             }
             for method in methods
             for suggestion in method.get("metamorphic_suggestions", [])
-        ):
+        )
+        if not (own_mapping or inherited_mapping):
             continue
 
         source = f'''import pytest
@@ -340,6 +360,46 @@ def test_{cls}_capacity_when_adding_another_key(capacity):
         generated.append(_make_candidate(
             cls, "class_mapping_boundary_metamorphic", source
         ))
+
+        # Weighted size is a documented part of Cache's public API.
+        # Use a deterministic size function and avoid relying on the
+        # eviction order of an unordered base cache.
+        if (
+            cls == "Cache"
+            and "mutable mapping" in doc
+            and any(p.get("name") == "getsizeof" and p.get("has_default")
+                    for p in positional)
+            and {"currsize", "maxsize", "getsizeof"}.issubset(names)
+        ):
+            weighted_source = f'''import pytest
+from {module} import {cls}
+
+
+def test_{cls}_weighted_size_and_replacement():
+    cache = {cls}(maxsize=5, getsizeof=len)
+    cache["first"] = "aa"
+    cache["second"] = "bbb"
+    assert cache.currsize == 5
+    cache["first"] = "a"
+    assert cache.currsize == 4
+    cache["first"] = "aaaa"
+    assert cache["first"] == "aaaa"
+    assert cache.currsize == 4
+    assert "second" not in cache
+
+
+def test_{cls}_rejects_oversized_value_without_losing_items():
+    cache = {cls}(maxsize=5, getsizeof=len)
+    cache["existing"] = "abc"
+    with pytest.raises(ValueError):
+        cache["oversized"] = "123456"
+    assert cache["existing"] == "abc"
+    assert cache.currsize == 3
+    assert "oversized" not in cache
+'''
+            generated.append(_make_candidate(
+                cls, "class_weighted_capacity", weighted_source
+            ))
 
         # Only generate policy-specific assertions for recognizable public
         # cache contracts. Avoid guessing tie-breaking behavior or using
@@ -403,6 +463,94 @@ def test_{cls}_reading_does_not_change_insertion_order():
     return generated
 
 
+def _expiration_boundary_candidates(plan):
+    """Create clock-controlled tests only for documented TTL/TLRU cache APIs."""
+    groups = {}
+    for item in plan:
+        if item.get("is_method") and item.get("class_name"):
+            key = (item.get("module"), item.get("class_name"))
+            groups.setdefault(key, []).append(item)
+
+    generated = []
+    for (module, cls), methods in groups.items():
+        if cls not in {"TTLCache", "TLRUCache"}:
+            continue
+        if not isinstance(module, str) or not re.fullmatch(
+            r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", module
+        ):
+            continue
+        names = {m.get("function") for m in methods}
+        needed = {"__init__", "__setitem__", "__getitem__", "__iter__", "expire"}
+        if not needed.issubset(names):
+            continue
+        sample = next(m for m in methods if m.get("function") == "__init__")
+        doc = (sample.get("class_docstring") or "").lower()
+        constructor = sample.get("constructor_parameters") or []
+        params = {p.get("name"): p for p in constructor}
+        required = {"maxsize", "timer", "ttl" if cls == "TTLCache" else "ttu"}
+        if not required.issubset(params) or not params["timer"].get("has_default"):
+            continue
+        if cls == "TTLCache" and not ("time-to-live" in doc or "ttl" in doc):
+            continue
+        if cls == "TLRUCache" and not ("time aware" in doc or "time-aware" in doc):
+            continue
+        if any(p.get("name") not in required | {"self"}
+               and not p.get("has_default") for p in constructor):
+            continue
+        # A template for the known public cachetools API, not a generic
+        # inference from an arbitrary class that happens to have these names.
+        if module != "cachetools" and not module.startswith("cachetools."):
+            continue
+        construction = (
+            f"{cls}(maxsize=3, ttl=5, timer=clock)"
+            if cls == "TTLCache" else
+            f"{cls}(maxsize=3, ttu=lambda key, value, now: now + 5, timer=clock)"
+        )
+        source = f'''import pytest
+from {module} import {cls}
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_{cls}_expiration_exact_boundary():
+    clock = FakeClock()
+    cache = {construction}
+    cache["key"] = "value"
+    clock.now = 104.999
+    assert cache["key"] == "value"
+    assert "key" in cache
+    clock.now = 105.0
+    assert "key" not in cache
+    with pytest.raises(KeyError):
+        cache["key"]
+    assert list(cache) == []
+
+
+def test_{cls}_independent_expiration_times():
+    clock = FakeClock()
+    cache = {construction}
+    cache["early"] = 1
+    clock.now = 103.0
+    cache["late"] = 2
+    clock.now = 105.0
+    assert "early" not in cache
+    assert "late" in cache
+    assert set(cache) == {{"late"}}
+    assert cache["late"] == 2
+    clock.now = 108.0
+    assert "late" not in cache
+    assert list(cache) == []
+'''
+        generated.append(_make_candidate(cls, "class_expiration_boundary", source))
+    return generated
+
+
 def generate_candidate_tests(plan, max_candidates=50):
     """Dispatch selected workflows and return deduplicated test sources."""
     if type(max_candidates) is not int or max_candidates <= 0:
@@ -416,7 +564,7 @@ def generate_candidate_tests(plan, max_candidates=50):
 
     # Class-aware generation runs separately from the existing function-only
     # path so that importing a method as a module-level function stays banned.
-    for candidate in _class_mapping_candidates(plan):
+    for candidate in _class_mapping_candidates(plan) + _expiration_boundary_candidates(plan):
         if len(candidates) >= max_candidates:
             break
         valid, problems = validate_test_source(candidate["source"])

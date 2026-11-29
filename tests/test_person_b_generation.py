@@ -54,7 +54,7 @@ def test_generates_class_mapping_tests_for_cachetools(tmp_path):
         if candidate['technique'] == 'class_mapping_boundary_metamorphic':
             (tmp_path / candidate['filename']).write_text(candidate['source'])
     # Execute every generated mapping test against the correct package.
-    assert pytest.main(['-q', str(tmp_path)]) == 0
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
 
 
 def test_rejects_arbitrary_class_with_mapping_dunders():
@@ -113,12 +113,13 @@ def test_generates_distinct_policy_tests_for_cachetools(tmp_path):
     assert {(c['function'], c['technique']) for c in policy_candidates} == {
         ('LRUCache', 'class_lru_eviction'),
         ('LFUCache', 'class_lfu_eviction'),
+        ('FIFOCache', 'class_fifo_eviction'),
     }
     for candidate in policy_candidates:
         valid, problems = validate_test_source(candidate['source'])
         assert valid, problems
         (tmp_path / candidate['filename']).write_text(candidate['source'])
-    assert pytest.main(['-q', str(tmp_path)]) == 0
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
 
 
 def test_arbitrary_class_not_given_policy_eviction_tests():
@@ -134,3 +135,68 @@ def test_arbitrary_class_not_given_policy_eviction_tests():
     }]
     plan = _plan_from_source(source, 'example', relationships=relations)
     assert generate_candidate_tests(plan) == []
+
+
+def test_generates_fifo_inherited_mapping_policy_tests(tmp_path):
+    cachetools = pytest.importorskip('cachetools')
+    path = Path(cachetools.__file__)
+    relationships = _load_metatool().inspect_file(path)
+    plan = _plan_from_source(path.read_text(), 'cachetools',
+                             file='cachetools/__init__.py', relationships=relationships)
+    candidates = generate_candidate_tests(plan, max_candidates=100)
+    fifo = [candidate for candidate in candidates
+            if candidate['function'] == 'FIFOCache']
+    assert {'class_mapping_boundary_metamorphic', 'class_fifo_eviction'} <= {
+        candidate['technique'] for candidate in fifo
+    }
+    for candidate in fifo:
+        valid, problems = validate_test_source(candidate['source'])
+        assert valid, problems
+        (tmp_path / candidate['filename']).write_text(candidate['source'])
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
+
+
+def test_generates_weighted_capacity_tests_for_documented_cache(tmp_path):
+    cachetools = pytest.importorskip('cachetools')
+    path = Path(cachetools.__file__)
+    relationships = _load_metatool().inspect_file(path)
+    plan = _plan_from_source(path.read_text(), 'cachetools',
+                             file='cachetools/__init__.py', relationships=relationships)
+    candidates = generate_candidate_tests(plan, max_candidates=100)
+    weighted = [candidate for candidate in candidates
+                if candidate['technique'] == 'class_weighted_capacity']
+    assert len(weighted) == 1
+    assert weighted[0]['function'] == 'Cache'
+    valid, problems = validate_test_source(weighted[0]['source'])
+    assert valid, problems
+    (tmp_path / weighted[0]['filename']).write_text(weighted[0]['source'])
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
+
+
+def test_generates_documented_expiration_boundaries_for_cachetools(tmp_path):
+    cachetools = pytest.importorskip('cachetools')
+    path = Path(cachetools.__file__)
+    plan = _plan_from_source(path.read_text(), 'cachetools',
+                             file='cachetools/__init__.py')
+    candidates = generate_candidate_tests(plan, max_candidates=100)
+    expiration = [c for c in candidates if c['technique'] == 'class_expiration_boundary']
+    assert {c['function'] for c in expiration} == {'TTLCache', 'TLRUCache'}
+    for candidate in expiration:
+        valid, problems = validate_test_source(candidate['source'])
+        assert valid, problems
+        (tmp_path / candidate['filename']).write_text(candidate['source'])
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
+
+
+def test_rejects_unrelated_time_based_class():
+    source = '''class TTLCache:
+    """A time-to-live cache."""
+    def __init__(self, maxsize, ttl, timer=lambda: 0): pass
+    def __setitem__(self, key, value): pass
+    def __getitem__(self, key): return 0
+    def __iter__(self): return iter(())
+    def expire(self): pass
+'''
+    plan = _plan_from_source(source, 'unrelated')
+    assert not [c for c in generate_candidate_tests(plan)
+                if c['technique'] == 'class_expiration_boundary']
