@@ -1188,6 +1188,11 @@ def run_pytest(paths, seconds):
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if result.returncode != 0 and len(paths) > 1:
+        print('PHASE13_BASELINE_STDOUT:')
+        print(result.stdout[-4000:])
+        print('PHASE13_BASELINE_STDERR:')
+        print(result.stderr[-2000:])
     return result.returncode
 
 # No test is removed unless the known deterministic baseline passes.
@@ -1196,6 +1201,8 @@ if baseline_status != 0:
     print('PHASE13_JSON:' + json.dumps({
         'status': 'skipped', 'reason': 'protected baseline not passing',
         'baseline_exit_code': baseline_status,
+        'reference_cwd': str(Path.cwd()),
+        'protected_paths': protected_paths,
     }))
     raise SystemExit(0)
 removed, kept, uncertain = [], [], []
@@ -1238,6 +1245,11 @@ print('PHASE13_JSON:' + json.dumps({
         return []
     if report.get('status') != 'checked':
         print('AI reference filter skipped:', report.get('reason', 'unknown'))
+        if 'baseline_exit_code' in report:
+            print('Phase 13 diagnostic output:', output[-6500:])
+            print('Baseline exit code:', report['baseline_exit_code'])
+            print('Reference working directory:', report.get('reference_cwd'))
+            print('Protected paths:', report.get('protected_paths'))
         return []
     removed = report.get('removed', [])
     print(f'AI reference filter removed {len(removed)} failing file(s); '
@@ -1246,6 +1258,59 @@ print('PHASE13_JSON:' + json.dumps({
     for name in removed:
         print('Removed reference-failing AI test:', name)
     return removed
+
+
+def _retain_protected_tests(env, output_dir, protected_sources):
+    """Keep only protected deterministic tests when no oracle is available."""
+    allowed = sorted(protected_sources)
+
+    script = r"""
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+allowed = set(json.loads(sys.argv[2]))
+
+if not directory.is_dir():
+    raise SystemExit("Test directory missing")
+
+removed = []
+
+for path in directory.rglob("*.py"):
+    relative = path.relative_to(directory).as_posix()
+
+    if relative not in allowed:
+        path.unlink()
+        removed.append(relative)
+
+remaining = {
+    p.relative_to(directory).as_posix()
+    for p in directory.rglob("*.py")
+}
+
+if remaining != allowed:
+    raise SystemExit("Protected tests missing")
+
+print("SAFE_SELECTION:" + json.dumps(removed))
+"""
+
+    command = (
+        "python -c " + shlex.quote(script)
+        + " " + shlex.quote(str(output_dir))
+        + " " + shlex.quote(json.dumps(allowed))
+    )
+
+    result = env.execute(_apply_shell_timeout({"command": command}))
+    output = result.get("output", "")
+
+    if "SAFE_SELECTION:" not in output:
+        raise RuntimeError("Safe test selection failed: " + output[-1000:])
+
+    removed = json.loads(output.split("SAFE_SELECTION:")[-1].splitlines()[0])
+    print(f"Safe mode: removed {len(removed)} unverified AI files.")
+    return removed
+
 
 def solve(task, model, env) -> None:
     """Run the strategy-aware testing agent."""
@@ -1349,6 +1414,23 @@ def solve(task, model, env) -> None:
 
         print(f"Candidate preparation warning: {error}")
 
+    import os
+
+    if os.environ.get("AGENT_ALLOW_UNVERIFIED_AI") != "1" and protected_sources:
+        print(
+            "Deterministic-only mode: skipping AI generation; "
+            f"preserving {len(protected_sources)} test files."
+        )
+        _restore_protected_tests(env, task.new_tests_dir, protected_sources)
+        _cleanup_generated_tests(env, task.new_tests_dir)
+        _retain_protected_tests(env, task.new_tests_dir, protected_sources)
+        _enforce_test_count(
+            env,
+            task.new_tests_dir,
+            min(MAX_SUBMITTED_TESTS, effective_max_tests),
+        )
+        return
+
     agent = StrategyAwareAgent(
         model,
         env,
@@ -1389,11 +1471,18 @@ def solve(task, model, env) -> None:
             print(f"Final test validation warning: {error}")
 
         try:
-            _filter_ai_tests_against_reference(
-                env, task.new_tests_dir, protected_sources
-            )
+            import os
+
+            if os.environ.get("AGENT_ALLOW_UNVERIFIED_AI") == "1":
+                print("Experimental mode: retaining AI-generated tests.")
+            elif protected_sources:
+                _retain_protected_tests(
+                    env, task.new_tests_dir, protected_sources
+                )
+            else:
+                print("Safe mode warning: no deterministic tests available.")
         except Exception as error:
-            print(f'AI reference filter warning: {error}')
+            print(f'Final test selection warning: {error}')
 
         try:
             _enforce_test_count(
