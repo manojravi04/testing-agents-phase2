@@ -1,4 +1,5 @@
-"""Coordinate testing strategies and prioritize functions by risk."""
+
+"""Coordinate testing strategies and route eligible techniques to generators."""
 
 from student.strategies.boundary import (
     generate_boundary_cases,
@@ -11,29 +12,43 @@ from student.strategies.mutation_guidance import get_mutation_guidance
 
 TECHNIQUES = {
     "boundary_value": {
+        "id": "boundary_value",
         "name": "Boundary Value Analysis",
-        "description": "Test values at and around important boundaries.",
+        "description": "Test values at and around documented boundaries.",
     },
     "equivalence_partitioning": {
+        "id": "equivalence_partitioning",
         "name": "Equivalence Partitioning",
-        "description": "Group inputs into classes expected to behave similarly.",
+        "description": "Group inputs into documented behavioural classes.",
     },
     "metamorphic": {
+        "id": "metamorphic",
         "name": "Metamorphic Testing",
-        "description": "Test documented relationships between multiple executions.",
+        "description": "Test documented relationships between executions.",
     },
     "property_based": {
+        "id": "property_based",
         "name": "Property-Based Testing",
         "description": "Check documented properties across generated inputs.",
     },
     "mutation_guidance": {
+        "id": "mutation_guidance",
         "name": "Mutation Testing Guidance",
         "description": "Recommend tests that could detect common code changes.",
     },
     "risk_based": {
+        "id": "risk_based",
         "name": "Risk-Based Testing",
-        "description": "Prioritize functions with more potentially risky patterns.",
+        "description": "Prioritize functions with potentially risky patterns.",
     },
+}
+
+
+GENERATOR_TECHNIQUES = {
+    "boundary_value",
+    "equivalence_partitioning",
+    "property_based",
+    "metamorphic",
 }
 
 
@@ -52,7 +67,7 @@ RISK_WEIGHTS = {
 
 
 def calculate_risk(features):
-    """Calculate a simple heuristic risk score from detected patterns."""
+    """Calculate a heuristic risk score from detected code patterns."""
     if isinstance(features, dict):
         active_patterns = {
             pattern for pattern, enabled in features.items() if enabled
@@ -86,21 +101,20 @@ def calculate_risk(features):
 
 
 def select_strategies(features):
-    """
-    Select techniques from detected and documented feature flags.
-
-    Boundary and property assumptions must be supplied by specification
-    analysis, not inferred solely from source-code syntax.
-    """
+    """Select strategies supported by detected or documented features."""
     selected = [TECHNIQUES["risk_based"]]
 
-    if features.get("boundaries"):
-        selected.append(TECHNIQUES["boundary_value"])
+    if (
+        features.get("boundaries")
+        or features.get("lower") is not None
+        or features.get("upper") is not None
+    ):
+        selected.extend([
+            TECHNIQUES["boundary_value"],
+            TECHNIQUES["equivalence_partitioning"],
+        ])
+    elif features.get("equivalence_partitions"):
         selected.append(TECHNIQUES["equivalence_partitioning"])
-
-    if features.get("equivalence_partitions"):
-        if TECHNIQUES["equivalence_partitioning"] not in selected:
-            selected.append(TECHNIQUES["equivalence_partitioning"])
 
     if select_properties(features):
         selected.append(TECHNIQUES["property_based"])
@@ -114,15 +128,116 @@ def select_strategies(features):
     return selected
 
 
+def _has_supported_boundaries(features):
+    """Check whether documented boundaries can be generated safely."""
+    lower = features.get("lower")
+    upper = features.get("upper")
+
+    if lower is None and upper is None:
+        return False
+
+    for value in (lower, upper):
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+        ):
+            return False
+
+    lower_inclusive = features.get("lower_inclusive", True)
+    upper_inclusive = features.get("upper_inclusive", True)
+
+    if not isinstance(lower_inclusive, bool):
+        return False
+
+    if not isinstance(upper_inclusive, bool):
+        return False
+
+    has_float_boundary = any(
+        isinstance(value, float)
+        for value in (lower, upper)
+        if value is not None
+    )
+
+    if has_float_boundary:
+        step = features.get("boundary_step")
+
+        if (
+            isinstance(step, bool)
+            or not isinstance(step, (int, float))
+            or step <= 0
+        ):
+            return False
+
+    return True
+
+
+def _build_generation_workflows(features, strategies):
+    """
+    Route selected techniques to available generator foundations.
+
+    A selected strategy is not automatically generation-ready.
+    Required specification data must be present before a workflow
+    is marked ready.
+    """
+    selected_ids = {strategy["id"] for strategy in strategies}
+    workflows = []
+
+    if (
+        "boundary_value" in selected_ids
+        and _has_supported_boundaries(features)
+    ):
+        workflows.append({
+            "technique": "boundary_value",
+            "generator": "generate_boundary_cases",
+            "ready": True,
+        })
+
+    if (
+        "equivalence_partitioning" in selected_ids
+        and _has_supported_boundaries(features)
+    ):
+        workflows.append({
+            "technique": "equivalence_partitioning",
+            "generator": "generate_equivalence_partitions",
+            "ready": True,
+        })
+
+    if "property_based" in selected_ids:
+        properties = select_properties(features)
+
+        if properties:
+            workflows.append({
+                "technique": "property_based",
+                "generator": "build_hypothesis_test",
+                "properties": properties,
+                "ready": True,
+            })
+
+    if "metamorphic" in selected_ids:
+        relations = get_applicable_relations(features)
+
+        if relations:
+            workflows.append({
+                "technique": "metamorphic",
+                "generator": "build_assertion",
+                "relations": relations,
+                "ready": True,
+            })
+
+    return workflows
+
+
 def build_test_plan(analysis, documented_features=None):
     """
-    Build a prioritized testing plan for analyzed functions.
+    Build a prioritized per-function testing and generation plan.
 
-    documented_features should map function names to feature flags
-    established from project documentation or specification analysis.
+    documented_features maps function names to specification-derived
+    feature flags. These can be supplied by the specification extractor.
     """
     if not analysis.get("valid_python", False):
-        raise ValueError("Cannot build a test plan from invalid Python source.")
+        raise ValueError(
+            "Cannot build a test plan from invalid Python source."
+        )
 
     documented_features = documented_features or {}
     plan = []
@@ -137,33 +252,72 @@ def build_test_plan(analysis, documented_features=None):
             **documented_features.get(name, {}),
         }
 
-        risk = calculate_risk(function.get("patterns", []))
+        patterns = function.get("patterns", [])
+        risk = calculate_risk(patterns)
         strategies = select_strategies(features)
+        workflows = _build_generation_workflows(features, strategies)
+
+        lower = features.get("lower")
+        upper = features.get("upper")
 
         item = {
             "function": name,
-            "line": function["line"],
+            "file": function.get("file"),
+            "module": function.get("module"),
+            "line": function.get("line"),
+            "features": features,
+            "documented_boundaries": {
+                key: features[key]
+                for key in (
+                    "lower",
+                    "upper",
+                    "lower_inclusive",
+                    "upper_inclusive",
+                    "boundary_step",
+                    "invalid_exception",
+                )
+                if key in features
+            },
             "risk": risk,
             "strategies": strategies,
+            "generation_workflows": workflows,
             "properties": select_properties(features),
             "metamorphic_relations": get_applicable_relations(features),
             "mutation_guidance": get_mutation_guidance(features),
         }
 
-        # Generate integer-range candidates only when documented
-        # integer boundaries are explicitly supplied.
-        if features.get("boundaries"):
-            lower = features.get("lower")
-            upper = features.get("upper")
+        # Preserve function metadata needed by candidate generators.
+        for metadata_key in (
+            "signature",
+            "arguments",
+            "parameters",
+            "return_annotation",
+            "is_method",
+        ):
+            if metadata_key in function:
+                item[metadata_key] = function[metadata_key]
+
+        # Generate concrete cases for all supported documented boundaries.
+        if _has_supported_boundaries(features):
+            step = features.get("boundary_step", 1)
+            lower_inclusive = features.get("lower_inclusive", True)
+            upper_inclusive = features.get("upper_inclusive", True)
 
             item["boundary_cases"] = generate_boundary_cases(
                 lower=lower,
                 upper=upper,
+                lower_inclusive=lower_inclusive,
+                upper_inclusive=upper_inclusive,
+                step=step,
             )
+
             item["equivalence_partitions"] = (
                 generate_equivalence_partitions(
                     lower=lower,
                     upper=upper,
+                    lower_inclusive=lower_inclusive,
+                    upper_inclusive=upper_inclusive,
+                    step=step,
                 )
             )
 

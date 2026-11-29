@@ -152,6 +152,64 @@ def _normalized_features(patterns):
         "stateful": "state_changes" in patterns,
     }
 
+def _parameter_metadata(node):
+    """Extract parameter names, kinds, annotations, and defaults."""
+    args = node.args
+    positional = list(args.posonlyargs) + list(args.args)
+    default_start = len(positional) - len(args.defaults)
+
+    parameters = []
+
+    for index, argument in enumerate(positional):
+        default = args.defaults[index - default_start] if index >= default_start else None
+        parameters.append({
+            "name": argument.arg,
+            "kind": (
+                "positional_only"
+                if index < len(args.posonlyargs)
+                else "positional_or_keyword"
+            ),
+            "annotation": (
+                ast.unparse(argument.annotation)
+                if argument.annotation else None
+            ),
+            "has_default": default is not None,
+        })
+
+    if args.vararg:
+        parameters.append({
+            "name": args.vararg.arg,
+            "kind": "var_positional",
+            "annotation": (
+                ast.unparse(args.vararg.annotation)
+                if args.vararg.annotation else None
+            ),
+            "has_default": False,
+        })
+
+    for argument, default in zip(args.kwonlyargs, args.kw_defaults):
+        parameters.append({
+            "name": argument.arg,
+            "kind": "keyword_only",
+            "annotation": (
+                ast.unparse(argument.annotation)
+                if argument.annotation else None
+            ),
+            "has_default": default is not None,
+        })
+
+    if args.kwarg:
+        parameters.append({
+            "name": args.kwarg.arg,
+            "kind": "var_keyword",
+            "annotation": (
+                ast.unparse(args.kwarg.annotation)
+                if args.kwarg.annotation else None
+            ),
+            "has_default": False,
+        })
+
+    return parameters
 
 def analyze_source(source):
     """Analyze Python source and suggest tests for potentially risky patterns."""
@@ -169,7 +227,11 @@ def analyze_source(source):
     all_patterns = set()
 
     class ModuleFunctionFinder(ast.NodeVisitor):
-        """Find functions while keeping their analysis scopes separate."""
+        """Find functions and preserve their API signature metadata."""
+
+        def __init__(self):
+            self.class_depth = 0
+            self.function_depth = 0
 
         def visit_FunctionDef(self, node):
             analyzer = FunctionAnalyzer()
@@ -191,21 +253,33 @@ def analyze_source(source):
                     for pattern in sorted(patterns)
                 ],
                 "features": _normalized_features(patterns),
+                "parameters": _parameter_metadata(node),
+                "return_annotation": (
+                    ast.unparse(node.returns)
+                    if node.returns else None
+                ),
+                "signature": ast.unparse(node.args),
+                "is_method": (
+                    self.class_depth > 0 or self.function_depth > 0
+                ),
             })
 
-            # Search nested definitions separately, not as part of this function.
+            self.function_depth += 1
             for statement in node.body:
                 if isinstance(
                     statement,
                     (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
                 ):
                     self.visit(statement)
+            self.function_depth -= 1
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_ClassDef(self, node):
+            self.class_depth += 1
             for statement in node.body:
                 self.visit(statement)
+            self.class_depth -= 1
 
     ModuleFunctionFinder().visit(tree)
 

@@ -1,18 +1,65 @@
+
 """Strategy-coordinated software testing agent."""
 
-import json
+import base64
 import shlex
 from pathlib import Path
 
 import yaml
-from minisweagent.agents.default import DefaultAgent
+from minisweagent.agents.default import DefaultAgent, LimitsExceeded
 
 from student.strategies.static_analysis import analyze_source
 from student.strategies.selector import build_test_plan
+from student.strategies.generation import generate_candidate_tests
+from student.strategies.validation import validate_test_source
+
+
+# Assignment-wide execution and resource limits.
+MAX_SUBMITTED_TESTS = 300
+MAX_AGENT_STEPS = 120
+MAX_SHELL_COMMAND_TIMEOUT_SECONDS = 120
+PER_TEST_TIMEOUT_SECONDS = 10
+MAX_TEST_SUITE_TIMEOUT_SECONDS = 300
+TEST_SUITE_TIMEOUT_SECONDS = 110
+MAX_PROJECT_TOKENS = 400_000
+
+# Keep captured output bounded when reporting test failures.
+MAX_TEST_OUTPUT_CHARS = 20000
+
+
+def _module_name_for_file(filename, package):
+    """Convert a package-relative Python file path into an import path."""
+    package_path = Path(package.replace(".", "/"))
+    file_path = Path(filename)
+
+    try:
+        relative_path = file_path.relative_to(package_path)
+    except ValueError:
+        return None
+
+    module_parts = list(package.replace("/", ".").split("."))
+    relative_parts = list(relative_path.with_suffix("").parts)
+
+    if relative_parts == ["__init__"]:
+        relative_parts = []
+
+    if not relative_parts or relative_parts[-1] != "__init__":
+        module_parts.extend(
+            part for part in relative_parts if part != "__init__"
+        )
+
+    module = ".".join(module_parts)
+
+    if not module or any(
+        not part.isidentifier() for part in module.split(".")
+    ):
+        return None
+
+    return module
 
 
 def _get_project_analysis(env, package):
-    """Analyze Python files only inside the target package."""
+    """Analyze Python files inside the target package."""
     package_path = shlex.quote(package)
 
     result = env.execute({
@@ -25,21 +72,24 @@ def _get_project_analysis(env, package):
         )
     })
 
-    output = result.get("output", "")
     filenames = [
         line.strip()
-        for line in output.splitlines()
+        for line in result.get("output", "").splitlines()
         if line.strip().endswith(".py")
     ]
 
     analyses = []
 
     for filename in filenames:
+        module = _module_name_for_file(filename, package)
+        if module is None:
+            continue
+
         read_result = env.execute({
             "command": "cat " + shlex.quote(filename)
         })
-
         source = read_result.get("output", "")
+
         if not source:
             continue
 
@@ -48,50 +98,1001 @@ def _get_project_analysis(env, package):
         if analysis.get("valid_python"):
             for function in analysis["functions"]:
                 function["file"] = filename
+                function["module"] = module
             analyses.extend(analysis["functions"])
 
-    combined = {
+    return build_test_plan({
         "valid_python": True,
         "functions": analyses,
+    })
+
+
+def _write_candidate_tests(env, candidates, output_dir):
+    # Validate and write candidates without overwriting existing files.
+    written = []
+    seen_filenames = set()
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+
+        filename = candidate.get("filename")
+        content = candidate.get("source")
+        technique = candidate.get("technique", "unknown")
+
+        if not isinstance(filename, str) or not isinstance(content, str):
+            print("Rejected candidate with invalid filename or source.")
+            continue
+
+        if (
+            not filename.startswith("test_agent_")
+            or not filename.endswith(".py")
+            or "/" in filename
+            or "\\" in filename
+        ):
+            print(f"Rejected candidate with unsafe filename: {filename}")
+            continue
+
+        if filename in seen_filenames:
+            continue
+        seen_filenames.add(filename)
+
+        valid, problems = validate_test_source(content)
+        if not valid:
+            print(
+                f"Rejected candidate {filename}: "
+                + "; ".join(problems)
+            )
+            continue
+
+        encoded = base64.b64encode(
+            content.encode("utf-8")
+        ).decode("ascii")
+
+        remote_code = (
+            "import base64; "
+            "from pathlib import Path; "
+            "import sys; "
+            "directory = Path(sys.argv[1]); "
+            "filename = sys.argv[2]; "
+            "content = base64.b64decode(sys.argv[3]).decode('utf-8'); "
+            "directory.mkdir(parents=True, exist_ok=True); "
+            "target = directory / filename; "
+            "status = ('conflict' if target.is_symlink() else "
+            "('same' if target.exists() and "
+            "target.read_text(encoding='utf-8') == content else "
+            "('conflict' if target.exists() else 'created'))); "
+            "target.write_text(content, encoding='utf-8') "
+            "if status == 'created' else None; "
+            "print(status)"
+        )
+
+        command = (
+            "python -c "
+            + shlex.quote(remote_code)
+            + " "
+            + shlex.quote(str(output_dir))
+            + " "
+            + shlex.quote(filename)
+            + " "
+            + shlex.quote(encoded)
+        )
+
+        result = env.execute(
+            _apply_shell_timeout({"command": command})
+        )
+        lines = result.get("output", "").strip().splitlines()
+        status = lines[-1] if lines else ""
+
+        if status in {"created", "same"}:
+            written.append({
+                "filename": filename,
+                "technique": technique,
+            })
+            print(f"Accepted candidate file: {filename}")
+        else:
+            print(f"Rejected conflicting or unwritable candidate: {filename}")
+
+    return written
+
+
+def _run_generated_tests(env, output_dir):
+    """Run generated tests with optional pytest-timeout and a built-in fallback."""
+    import base64
+    import shlex
+
+    fallback_script = r'''
+import signal
+import sys
+import threading
+import pytest
+
+class BuiltInPerTestTimeout:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        if (
+            not hasattr(signal, "SIGALRM")
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            yield
+            return
+
+        old_handler = signal.getsignal(signal.SIGALRM)
+        old_timer = signal.getitimer(signal.ITIMER_REAL)
+
+        def timeout_handler(signum, frame):
+            print("__PER_TEST_TIMEOUT__", flush=True)
+            raise TimeoutError(
+                "Test exceeded the 10-second per-test timeout"
+            )
+
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+
+            if old_timer[0] > 0:
+                signal.setitimer(
+                    signal.ITIMER_REAL,
+                    old_timer[0],
+                    old_timer[1],
+                )
+
+test_dir = sys.argv[1]
+
+exit_code = pytest.main(
+    [
+        "-q",
+        "--tb=short",
+        "--disable-warnings",
+        test_dir,
+    ],
+    plugins=[BuiltInPerTestTimeout()],
+)
+
+sys.exit(int(exit_code))
+'''
+
+    runner = r'''
+import subprocess
+import sys
+
+test_dir = sys.argv[1]
+
+try:
+    help_result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    help_text = (
+        (help_result.stdout or "") +
+        (help_result.stderr or "")
+    )
+
+    has_timeout_plugin = "--timeout" in help_text
+
+    if has_timeout_plugin:
+        print("__PER_TEST_TIMEOUT_PLUGIN__", flush=True)
+        command = [
+            sys.executable, "-m", "pytest",
+            "-q", "--tb=short", "--disable-warnings",
+            "--timeout=10", test_dir,
+        ]
+    else:
+        print("__BUILT_IN_TIMEOUT_FALLBACK__", flush=True)
+
+        fallback = sys.argv[2]
+        command = [
+            sys.executable, "-c", fallback, test_dir
+        ]
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=110,
+    )
+
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+
+    sys.exit(result.returncode)
+
+except subprocess.TimeoutExpired as exc:
+    print("__SUITE_TIMEOUT__", flush=True)
+
+    for output in (exc.stdout, exc.stderr):
+        if output:
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", errors="replace")
+            print(output)
+
+    sys.exit(124)
+'''
+
+    encoded_runner = base64.b64encode(
+        runner.encode("utf-8")
+    ).decode("ascii")
+
+    encoded_fallback = base64.b64encode(
+        fallback_script.encode("utf-8")
+    ).decode("ascii")
+
+    command = (
+        "python -c "
+        + shlex.quote(
+            "import base64; exec(base64.b64decode("
+            + repr(encoded_runner)
+            + ").decode('utf-8'))"
+        )
+        + " "
+        + shlex.quote(str(output_dir))
+        + " "
+        + shlex.quote(
+            base64.b64decode(encoded_fallback).decode("utf-8")
+        )
+    )
+
+    print("Running generated tests for initial execution and triage...")
+    result = env.execute({"command": command})
+
+    if isinstance(result, dict):
+        output = str(result.get("output", ""))
+        exit_code = result.get(
+            "returncode",
+            result.get("exit_code"),
+        )
+    else:
+        output = str(result)
+        exit_code = None
+
+    output = output[-MAX_TEST_OUTPUT_CHARS:]
+
+    if (
+        "__SUITE_TIMEOUT__" in output
+        or "__PER_TEST_TIMEOUT__" in output
+        or "Timeout (>" in output
+        or exit_code == 124
+    ):
+        status = "timeout_or_inconclusive"
+    elif exit_code == 0:
+        status = "passed"
+    elif exit_code is not None:
+        status = "failures_or_collection_errors"
+    elif any(
+        marker in output
+        for marker in (
+            " failed",
+            " error",
+            "ERROR",
+            " interrupted",
+            "No tests ran",
+        )
+    ):
+        status = "failures_or_collection_errors"
+    else:
+        status = "completed_with_unknown_exit_status"
+
+    if "__PER_TEST_TIMEOUT_PLUGIN__" in output:
+        timeout_method = "pytest-timeout plugin"
+    elif "__BUILT_IN_TIMEOUT_FALLBACK__" in output:
+        timeout_method = "built-in signal fallback"
+    else:
+        timeout_method = "not confirmed"
+
+    return {
+        "status": status,
+        "output": output,
+        "exit_code": exit_code,
+        "per_test_timeout": "10 seconds (" + timeout_method + ")",
     }
 
-    return build_test_plan(combined)
+
+def _execution_instructions(execution_result):
+    """Convert the initial pytest result into useful agent instructions."""
+    if not execution_result:
+        return [
+            "No coordinator-managed pytest run was available.",
+            "Run the generated tests before drawing conclusions.",
+        ]
+
+    status = execution_result.get("status", "unknown")
+    output = execution_result.get("output", "")
+    exit_code = execution_result.get("exit_code")
+
+    instructions = [
+        "\nCOORDINATOR-MANAGED INITIAL TEST EXECUTION:",
+        f"Initial pytest status: {status}",
+        f"Initial pytest exit code: {exit_code}",
+        "The coordinator has already attempted one initial run of the "
+        "generated test suite.",
+        "Inspect the captured output below before deciding what to do.",
+        "Do not rerun unchanged tests merely to repeat the same result.",
+    ]
+
+    if status == "passed":
+        instructions.append(
+            "The initial generated suite passed. Preserve valid tests. "
+            "You may add further documentation-grounded tests."
+        )
+    elif status == "timeout_or_inconclusive":
+        instructions.append(
+            "The initial run timed out or was inconclusive. Do not classify "
+            "this as a product bug. Investigate slow or hanging tests and "
+            "avoid repeating the same expensive run."
+        )
+    elif status == "execution_error":
+        instructions.append(
+            "The coordinator could not complete the initial pytest command. "
+            "Treat this as an execution or infrastructure problem until "
+            "resolved, not as evidence of a product bug."
+        )
+    elif status == "failures_or_collection_errors":
+        instructions.append(
+            "The initial run reported failures or collection errors. "
+            "Inspect each traceback and identify whether it is caused by "
+            "test syntax, imports, dependencies, invalid arguments, setup, "
+            "or a possible product assertion failure."
+        )
+
+    instructions.extend([
+        "For each failing test, inspect the complete relevant traceback.",
+        "Check the public documentation, docstrings, function signature, "
+        "and documented preconditions again before retaining the test.",
+        "Import errors, collection errors, syntax errors, missing "
+        "dependencies, and invalid test setup are not confirmed bugs.",
+        "A reproducible assertion failure on a documented valid input "
+        "may be retained as a potential bug-finding test.",
+        "For Hypothesis failures, inspect the minimized counterexample "
+        "and confirm it satisfies the documented preconditions.",
+        "Remove or correct tests whose assumptions or generated inputs "
+        "are invalid. Do not weaken a valid assertion to make it pass.",
+        "If you modify or add tests, validate them and run only the "
+        "changed tests where practical. Avoid repeating unchanged tests.",
+        "Do not report a bug solely because pytest returned a nonzero status.",
+        "\nINITIAL PYTEST OUTPUT:",
+        output or "(No pytest output was captured.)",
+    ])
+
+    return instructions
+
+
+def _strategy_instructions(
+    plan,
+    generated_candidates=None,
+    execution_result=None,
+):
+    """Turn selected workflows and execution results into instructions."""
+    instructions = [
+        "Use the following strategy plan to guide which tests you generate.",
+        "Only use techniques explicitly selected for each function.",
+        "Do not invent undocumented input limits or expected outputs.",
+        "Check function signatures and public APIs before choosing test inputs.",
+        "All generated tests must go in tests_new/.",
+        "",
+        "TEST EXECUTION AND FAILURE TRIAGE:",
+        "Run generated tests and inspect complete relevant pytest output "
+        "and tracebacks.",
+        "Do not automatically classify every failing Hypothesis test as "
+        "a product bug.",
+        "A reproducible assertion failure with a valid input and a "
+        "documented property may indicate a genuine bug.",
+        "Inspect Hypothesis's minimized counterexample and confirm that "
+        "the input satisfies the documented preconditions.",
+        "A TypeError or other exception caused by an incompatible generated "
+        "argument, incorrect function signature, or invalid test setup is "
+        "a test-generation problem, not evidence of a product bug.",
+        "Import errors, collection errors, syntax errors, and missing "
+        "dependencies are test infrastructure or generation problems.",
+        "Timeouts, flaky results, and inconclusive runs must not be "
+        "reported as confirmed bugs without further investigation.",
+        "If a failure is caused by an invalid assumption in the test, "
+        "correct or discard that test.",
+        "If the failure is reproducible and the test is valid, retain "
+        "the test as a potential bug-finding test.",
+        "Never weaken a valid assertion merely to make a test pass.",
+        "Do not report a bug solely because a test failed.",
+    ]
+
+    for item in plan:
+        function = item["function"]
+        instructions.append(f"\nFunction: {function}")
+        instructions.append(
+            f"Risk: {item['risk']['level']} "
+            f"({item['risk']['score']}/10)"
+        )
+
+        workflows = item.get("generation_workflows", [])
+
+        if not workflows:
+            instructions.append(
+                "Selected generation techniques: none. Use ordinary "
+                "documentation-grounded example tests."
+            )
+            continue
+
+        for workflow in workflows:
+            technique = workflow["technique"]
+
+            if technique == "boundary_value":
+                instructions.append(
+                    "BOUNDARY VALUE ANALYSIS: Use only documented numeric "
+                    "boundaries. Respect lower/upper inclusivity and any "
+                    "documented step. Test valid boundary inputs for "
+                    "acceptance. Assert rejection only when the documented "
+                    "exception behaviour is available."
+                )
+
+            elif technique == "equivalence_partitioning":
+                instructions.append(
+                    "EQUIVALENCE PARTITIONING: Use representatives from "
+                    "documented equivalence classes. Respect singleton and "
+                    "one-sided ranges. Do not invent expected return values "
+                    "or assume undocumented invalid-input behaviour."
+                )
+
+            elif technique == "property_based":
+                instructions.append(
+                    "PROPERTY-BASED TESTING: Generate Hypothesis tests only "
+                    "for documented properties and compatible signatures. "
+                    "Use supported input strategies. Inspect minimized "
+                    "counterexamples before deciding whether a failure "
+                    "indicates a product bug."
+                )
+
+                for prop in workflow.get("properties", []):
+                    instructions.append(
+                        f"Property: {prop['name']} — {prop['description']}"
+                    )
+
+            elif technique == "metamorphic":
+                instructions.append(
+                    "METAMORPHIC TESTING: Generate tests only for documented "
+                    "relationships, using valid inputs and meaningful "
+                    "operation sequences."
+                )
+
+                for relation in workflow.get("relations", []):
+                    instructions.append(
+                        f"Relation: {relation['name']} — "
+                        f"{relation['description']}"
+                    )
+
+    if generated_candidates:
+        instructions.append(
+            "\nPRE-GENERATED TESTS: The coordinator has already created "
+            "these strategy-specific candidate files in tests_new/."
+        )
+
+        for candidate in generated_candidates:
+            instructions.append(
+                f"- {candidate['filename']} "
+                f"(technique: {candidate['technique']})"
+            )
+
+        instructions.append(
+            "Inspect the initial execution results for these tests. "
+            "Do not create duplicate copies. Correct or discard invalid "
+            "tests only when justified by public documentation and the API."
+        )
+
+    instructions.extend(
+        _execution_instructions(execution_result)
+    )
+
+    instructions.append(
+        "\nDo not apply a technique to a function unless it appears in "
+        "that function's selected generation workflows."
+    )
+
+    return "\n".join(instructions)
+
+
+def _apply_shell_timeout(action, timeout_seconds=MAX_SHELL_COMMAND_TIMEOUT_SECONDS):
+    """Wrap a shell command so its process is terminated at the time limit."""
+    import base64
+
+    if not isinstance(action, dict):
+        return action
+
+    command = action.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return action
+
+    if type(timeout_seconds) is not int or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be a positive integer")
+
+    wrapper = r"""
+import base64
+import os
+import signal
+import subprocess
+import sys
+
+command = base64.b64decode(sys.argv[1]).decode("utf-8")
+timeout = int(sys.argv[2])
+
+process = subprocess.Popen(
+    command,
+    shell=True,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    start_new_session=True,
+)
+
+try:
+    output, _ = process.communicate(timeout=timeout)
+    if output:
+        sys.stdout.write(output)
+    raise SystemExit(process.returncode)
+
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, AttributeError):
+        process.kill()
+
+    output, _ = process.communicate()
+    if output:
+        sys.stdout.write(output)
+
+    print(
+        f"__SHELL_COMMAND_TIMEOUT__: command exceeded {timeout} seconds",
+        flush=True,
+    )
+    raise SystemExit(124)
+"""
+
+    encoded_command = base64.b64encode(
+        command.encode("utf-8")
+    ).decode("ascii")
+
+    wrapped_command = (
+        "python -c "
+        + shlex.quote(wrapper)
+        + " "
+        + shlex.quote(encoded_command)
+        + " "
+        + str(timeout_seconds)
+    )
+
+    updated_action = dict(action)
+    updated_action["command"] = wrapped_command
+    return updated_action
+
+
+def _extract_token_usage(message):
+    """Extract actual OpenRouter token usage from a model message."""
+    if not isinstance(message, dict):
+        return None
+
+    extra = message.get("extra", {})
+    response = extra.get("response", {}) if isinstance(extra, dict) else {}
+    usage = response.get("usage", {}) if isinstance(response, dict) else {}
+
+    if not isinstance(usage, dict):
+        return None
+
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+
+    def valid_count(value):
+        return type(value) is int and value >= 0
+
+    if valid_count(total):
+        return total
+
+    if valid_count(prompt) and valid_count(completion):
+        return prompt + completion
+
+    return None
+
+
+def _token_limit_exit():
+    """Create the standard mini-swe-agent exit for an exhausted token budget."""
+    return LimitsExceeded(
+        {
+            "role": "exit",
+            "content": "Project token budget exhausted.",
+            "extra": {
+                "exit_status": "TokenBudgetExceeded",
+                "submission": "",
+            },
+        }
+    )
+
+
+class StrategyAwareAgent(DefaultAgent):
+    """DefaultAgent with strategy-aware instructions before model queries."""
+
+    def __init__(
+        self,
+        *args,
+        strategy_plan=None,
+        generated_candidates=None,
+        execution_result=None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+
+        self.strategy_plan = strategy_plan or []
+        self.generated_candidates = generated_candidates or []
+        self.execution_result = execution_result
+        self.project_tokens = 0
+        self.token_usage_unknown = False
+
+        self.strategy_context = _strategy_instructions(
+            self.strategy_plan,
+            self.generated_candidates,
+            self.execution_result,
+        )
+
+    def query(self):
+        """Add strategy context and enforce the cumulative project token limit."""
+        if not any(
+            message.get("role") == "assistant"
+            for message in self.messages
+        ):
+            self.messages[1]["content"] += (
+                "\n\n## Selected Testing Strategies\n"
+                + self.strategy_context
+            )
+
+        if self.token_usage_unknown:
+            raise _token_limit_exit()
+
+        if self.project_tokens >= MAX_PROJECT_TOKENS:
+            raise _token_limit_exit()
+
+        try:
+            message = super().query()
+        except Exception as error:
+            # OpenRouter can attach usage metadata to format-error messages too.
+            error_messages = getattr(error, "messages", [])
+            if error_messages:
+                used = _extract_token_usage(error_messages[0])
+                if used is None:
+                    self.token_usage_unknown = True
+                else:
+                    self.project_tokens += used
+            raise
+
+        used = _extract_token_usage(message)
+
+        if used is None:
+            self.token_usage_unknown = True
+            raise _token_limit_exit()
+
+        self.project_tokens += used
+        print(
+            f"Project token usage: "
+            f"{self.project_tokens:,}/{MAX_PROJECT_TOKENS:,}"
+        )
+
+        if self.project_tokens >= MAX_PROJECT_TOKENS:
+            raise _token_limit_exit()
+
+        return message
+
+    def execute_actions(self, message):
+        """Execute model commands with the assignment shell timeout."""
+        actions = message.get("extra", {}).get("actions", [])
+        limited_actions = [
+            _apply_shell_timeout(action)
+            for action in actions
+        ]
+        outputs = [
+            self.env.execute(action)
+            for action in limited_actions
+        ]
+        return self.add_messages(
+            *self.model.format_observation_messages(
+                message,
+                outputs,
+                self.get_template_vars(),
+            )
+        )
 
 
 def solve(task, model, env) -> None:
+    """Run the strategy-aware testing agent."""
     prompts = yaml.safe_load(
         (Path(task.student_dir) / "prompts" / "agent.yaml").read_text()
     )
 
     try:
-        strategy_plan = _get_project_analysis(env, task.package)[:20]
+        strategy_plan = _get_project_analysis(
+            env, task.package
+        )[:20]
     except Exception as error:
         strategy_plan = []
         print(f"Strategy analysis warning: {error}")
 
-    strategy_instructions = (
-        "\n\n## Strategy Coordination Plan\n"
-        "Use this plan to prioritize testing. Only apply properties "
-        "and expected behaviour supported by project documentation "
-        "and docstrings.\n"
-        + json.dumps(strategy_plan, indent=2)
-    )
+    generated_candidates = []
+    execution_result = None
 
-    agent = DefaultAgent(
+    try:
+        # Reserve room for tests the model may discover independently.
+        requested_max_tests = max(0, int(task.max_tests))
+        effective_max_tests = min(
+            MAX_SUBMITTED_TESTS,
+            requested_max_tests,
+        )
+        candidate_limit = min(30, effective_max_tests)
+
+        generated_candidates = generate_candidate_tests(
+            strategy_plan,
+            max_candidates=candidate_limit,
+        )
+
+        written_candidates = _write_candidate_tests(
+            env,
+            generated_candidates,
+            task.new_tests_dir,
+        )
+
+        print(
+            f"Prepared {len(written_candidates)} strategy-specific "
+            f"candidate test files."
+        )
+
+        generated_candidates = written_candidates
+
+        # Run the generated suite once before the model begins its
+        # broader documentation-grounded testing work.
+        if generated_candidates:
+            execution_result = _run_generated_tests(
+                env,
+                task.new_tests_dir,
+            )
+            print(
+                "Initial generated-test execution: "
+                f"{execution_result['status']}"
+            )
+        else:
+            print(
+                "No strategy-specific candidates were written; "
+                "the agent will generate documentation-grounded tests."
+            )
+
+    except Exception as error:
+        generated_candidates = []
+        execution_result = {
+            "status": "execution_error",
+            "output": str(error),
+            "exit_code": None,
+            "per_test_timeout": "unknown",
+        }
+        print(f"Candidate preparation warning: {error}")
+
+    agent = StrategyAwareAgent(
         model,
         env,
-        system_template=prompts["system_template"] + strategy_instructions,
+        strategy_plan=strategy_plan,
+        generated_candidates=generated_candidates,
+        execution_result=execution_result,
+        system_template=prompts["system_template"],
         instance_template=prompts["instance_template"],
-        step_limit=task.step_limit,
+        step_limit=(
+            min(MAX_AGENT_STEPS, int(task.step_limit))
+            if int(task.step_limit) > 0
+            else MAX_AGENT_STEPS
+        ),
         cost_limit=0,
         output_path=task.trajectory_path,
     )
 
-    agent.run(
-        project=task.project,
-        package=task.package,
-        summary=task.summary,
-        new_tests_dir=task.new_tests_dir,
-        max_tests=task.max_tests,
-        tools=task.tools,
+    try:
+        agent.run(
+            project=task.project,
+            package=task.package,
+            summary=task.summary,
+            new_tests_dir=task.new_tests_dir,
+            max_tests=effective_max_tests,
+            tools=task.tools,
+        )
+    finally:
+        try:
+            _cleanup_generated_tests(env, task.new_tests_dir)
+        except Exception as error:
+            print(f"Final test validation warning: {error}")
+
+        try:
+            _enforce_test_count(
+                env,
+                task.new_tests_dir,
+                min(MAX_SUBMITTED_TESTS, effective_max_tests),
+            )
+        except Exception as error:
+            print(f"Final test-count enforcement warning: {error}")
+
+
+def _count_collected_tests(env, output_dir):
+    """Return pytest's collected test-item count."""
+    import re
+
+    result = env.execute({
+        "command": (
+            "python -m pytest --collect-only -q "
+            + shlex.quote(str(output_dir))
+        )
+    })
+
+    output = result.get("output", "")
+    exit_code = result.get("returncode", result.get("exit_code"))
+
+    match = re.search(
+        r"(\d+) tests? collected",
+        output,
     )
+
+    if match:
+        return int(match.group(1))
+
+    if "no tests collected" in output.lower():
+        return 0
+
+    if exit_code not in (0, None):
+        raise RuntimeError(
+            "Could not collect generated tests: " + output[-4000:]
+        )
+
+    raise RuntimeError(
+        "Could not determine pytest collection count: " + output[-4000:]
+    )
+
+
+def _enforce_test_count(env, output_dir, maximum=MAX_SUBMITTED_TESTS):
+    """Remove excess test files until the collected count is within limit."""
+    if type(maximum) is not int or maximum < 0:
+        raise ValueError("maximum must be a non-negative integer")
+
+    count = _count_collected_tests(env, output_dir)
+
+    if count <= maximum:
+        print(f"Test submission count: {count}/{maximum}")
+        return count
+
+    print(
+        f"Test limit exceeded ({count}/{maximum}). "
+        "Removing excess generated test files."
+    )
+
+    while count > maximum:
+        command = (
+            "python -c "
+            + shlex.quote(
+                "from pathlib import Path; "
+                f"directory = Path({str(output_dir)!r}); "
+                "files = sorted(directory.glob('test_*.py'), reverse=True); "
+                "print(files[0] if files else 'NO_FILES'); "
+                "files[0].unlink() if files else None"
+            )
+        )
+
+        result = env.execute({"command": command})
+        output = result.get("output", "").strip()
+
+        if not output or output == "NO_FILES":
+            raise RuntimeError(
+                "Unable to reduce the collected test count safely."
+            )
+
+        count = _count_collected_tests(env, output_dir)
+
+    print(f"Final test submission count: {count}/{maximum}")
+    return count
+
+def _cleanup_generated_tests(env, output_dir):
+    """Remove unsafe or structurally invalid generated test files."""
+    import json
+
+    listing_code = (
+        "import base64, json; "
+        "from pathlib import Path; "
+        "import sys; "
+        "directory = Path(sys.argv[1]); "
+        "directory.mkdir(parents=True, exist_ok=True); "
+        "files = [{'name': p.name, "
+        "'content': base64.b64encode(p.read_bytes()).decode(), "
+        "'symlink': p.is_symlink()} "
+        "for p in sorted(directory.glob('test_*.py'))]; "
+        "print(base64.b64encode(json.dumps(files).encode()).decode())"
+    )
+
+    result = env.execute({
+        "command": (
+            "python -c "
+            + shlex.quote(listing_code)
+            + " "
+            + shlex.quote(str(output_dir))
+        )
+    })
+
+    output = result.get("output", "").strip()
+    try:
+        files = json.loads(
+            base64.b64decode(output.splitlines()[-1]).decode("utf-8")
+        )
+    except Exception as error:
+        raise RuntimeError(
+            "Could not safely inspect generated test files."
+        ) from error
+
+    rejected = []
+
+    for item in files:
+        filename = item.get("name", "")
+        safe_name = (
+            isinstance(filename, str)
+            and filename.startswith("test_")
+            and filename.endswith(".py")
+            and Path(filename).name == filename
+            and "/" not in filename
+            and "\\" not in filename
+        )
+
+        if not safe_name or item.get("symlink"):
+            rejected.append(filename)
+            continue
+
+        try:
+            content = base64.b64decode(
+                item["content"], validate=True
+            ).decode("utf-8")
+        except Exception:
+            rejected.append(filename)
+            continue
+
+        valid, problems = validate_test_source(content)
+        if not valid:
+            rejected.append(filename)
+            print(
+                f"Removing invalid test {filename}: "
+                + "; ".join(problems)
+            )
+
+    if rejected:
+        remove_code = (
+            "from pathlib import Path; "
+            "import sys; "
+            "directory = Path(sys.argv[1]); "
+            "names = sys.argv[2:]; "
+            "[(directory / n).unlink() for n in names "
+            "if Path(n).name == n and n.startswith('test_') "
+            "and n.endswith('.py') and "
+            "((directory / n).is_file() or "
+            "(directory / n).is_symlink())]; "
+            "print('Removed', len(names), 'invalid test file(s)')"
+        )
+        removal = env.execute({
+            "command": (
+                "python -c "
+                + shlex.quote(remove_code)
+                + " "
+                + shlex.quote(str(output_dir))
+                + " "
+                + " ".join(shlex.quote(n) for n in rejected)
+            )
+        })
+        print(removal.get("output", ""))
+
+    accepted_count = len(files) - len(rejected)
+    print(
+        f"Generated-test validation: {accepted_count} accepted, "
+        f"{len(rejected)} removed."
+    )
+    return accepted_count
+
+
