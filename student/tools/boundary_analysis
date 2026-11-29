@@ -116,11 +116,6 @@ def inspect_file(path):
 
 
 def main():
-
-    return results
-
-
-def main():
     parser = argparse.ArgumentParser(
         description="Find numeric boundary candidates in Python code."
     )
@@ -175,3 +170,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    

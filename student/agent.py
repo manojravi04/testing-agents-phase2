@@ -1,7 +1,7 @@
-
 """Strategy-coordinated software testing agent."""
 
 import base64
+import json
 import shlex
 from pathlib import Path
 
@@ -14,7 +14,6 @@ from student.strategies.generation import generate_candidate_tests
 from student.strategies.validation import validate_test_source
 
 
-# Assignment-wide execution and resource limits.
 MAX_SUBMITTED_TESTS = 300
 MAX_AGENT_STEPS = 120
 MAX_SHELL_COMMAND_TIMEOUT_SECONDS = 120
@@ -22,8 +21,7 @@ PER_TEST_TIMEOUT_SECONDS = 10
 MAX_TEST_SUITE_TIMEOUT_SECONDS = 300
 TEST_SUITE_TIMEOUT_SECONDS = 110
 MAX_PROJECT_TOKENS = 400_000
-
-# Keep captured output bounded when reporting test failures.
+TOKEN_BUDGET_RESERVE = 50_000
 MAX_TEST_OUTPUT_CHARS = 20000
 
 
@@ -57,10 +55,89 @@ def _module_name_for_file(filename, package):
 
     return module
 
+def _run_mutation_analysis(env, package):
+    """Run mutation analysis in the project workspace. Fail safely."""
+    tool_path = Path(__file__).resolve().parent / "tools" / "mutants"
+
+    command = (
+        f"python {shlex.quote(str(tool_path))} "
+        f"--target {shlex.quote(package)} "
+        "--time 20 --top 12 --json"
+    )
+
+    try:
+        result = env.execute({"command": command})
+        output = result.get("output", "")
+
+        if not output:
+            print("Mutation analysis returned no output; skipping.")
+            return {}
+
+        data = json.loads(output)
+
+        if not isinstance(data, dict) or not isinstance(data.get("functions"), list):
+            print("Mutation analysis returned an unexpected format; skipping.")
+            return {}
+
+        print(
+            "Mutation analysis: "
+            f"{data.get('survived', 0)} surviving candidates, "
+            f"{data.get('killed', 0)} killed."
+        )
+        return data
+
+    except Exception as exc:
+        print(f"Mutation analysis unavailable; continuing without it: {exc}")
+        return {}
 
 def _get_project_analysis(env, package):
-    """Analyze Python files inside the target package."""
+    """Analyze the project using static analysis and Person B's tools."""
     package_path = shlex.quote(package)
+    tool_directory = Path(__file__).resolve().parent / "tools"
+
+    def run_analysis_tool(tool_name, fallback):
+        """Run a bundled analysis tool without breaking static analysis."""
+        tool_path = tool_directory / tool_name
+
+        command = (
+            f"python {shlex.quote(str(tool_path))} "
+            f"{package_path}"
+        )
+
+        try:
+            result = env.execute({"command": command})
+            output = result.get("output", "")
+
+            if not output.strip():
+                raise RuntimeError("Tool returned no output")
+
+            data = json.loads(output)
+
+            if not isinstance(data, dict):
+                raise RuntimeError("Tool returned an unexpected JSON format")
+
+            return data
+
+        except Exception as error:
+            print(f"{tool_name} warning: {error}")
+            return fallback
+
+    specifications = run_analysis_tool(
+        "spec_extract",
+        {"files": [], "warnings": []},
+    )
+
+    boundary_analysis = run_analysis_tool(
+        "boundary_analysis",
+        {"results": [], "warnings": []},
+    )
+
+    metamorphic_analysis = run_analysis_tool(
+        "metamorphic_testing",
+        {"results": [], "warnings": []},
+    )
+
+    mutation_data = _run_mutation_analysis(env, package)
 
     result = env.execute({
         "command": (
@@ -82,12 +159,14 @@ def _get_project_analysis(env, package):
 
     for filename in filenames:
         module = _module_name_for_file(filename, package)
+
         if module is None:
             continue
 
         read_result = env.execute({
             "command": "cat " + shlex.quote(filename)
         })
+
         source = read_result.get("output", "")
 
         if not source:
@@ -99,16 +178,137 @@ def _get_project_analysis(env, package):
             for function in analysis["functions"]:
                 function["file"] = filename
                 function["module"] = module
+
             analyses.extend(analysis["functions"])
 
-    return build_test_plan({
-        "valid_python": True,
-        "functions": analyses,
-    })
+    # Match extracted documentation to functions and methods.
+    documented = {}
+
+    for file_data in specifications.get("files", []):
+        file_path = file_data.get("path")
+
+        for definition in file_data.get("definitions", []):
+            name = definition.get("name")
+
+            if name:
+                documented.setdefault(
+                    (file_path, name), []
+                ).append(definition)
+
+            for method in definition.get("methods", []):
+                method_name = method.get("name")
+
+                if method_name:
+                    documented.setdefault(
+                        (file_path, method_name), []
+                    ).append({
+                        **method,
+                        "class": definition.get("name"),
+                    })
+
+    # Match boundary suggestions to their source files.
+    boundaries_by_file = {}
+
+    for file_data in boundary_analysis.get("results", []):
+        file_path = file_data.get("file")
+
+        if file_path:
+            boundaries_by_file.setdefault(file_path, []).extend(
+                file_data.get("boundaries", [])
+            )
+
+    # Person B's metamorphic tool returns individual relationship records.
+    relations_by_operation = {}
+
+    for relation in metamorphic_analysis.get("results", []):
+        if not isinstance(relation, dict):
+            continue
+
+        file_path = relation.get("file")
+        operations = relation.get("operations", [])
+
+        for operation in operations:
+            relations_by_operation.setdefault(
+                (file_path, operation), []
+            ).append(relation)
+
+    # Attach available evidence to each analyzed function.
+    for function in analyses:
+        filename = function.get("file")
+        name = function.get("function")
+
+        function["specification_evidence"] = documented.get(
+            (filename, name), []
+        )
+
+        # Match source comparisons to the function's line range.
+        start_line = function.get("line", 0)
+
+        later_lines = [
+            other.get("line", 0)
+            for other in analyses
+            if other.get("file") == filename
+            and other.get("line", 0) > start_line
+        ]
+
+        end_line = min(later_lines) if later_lines else float("inf")
+
+        function["source_boundary_candidates"] = [
+            boundary
+            for boundary in boundaries_by_file.get(filename, [])
+            if start_line <= boundary.get("line", 0) < end_line
+        ]
+
+        function["metamorphic_suggestions"] = (
+            relations_by_operation.get((filename, name), [])
+        )
+
+        mutation_survivors = []
+
+        for mutation_function in mutation_data.get("functions", []):
+            mutation_file = Path(
+                mutation_function.get("file", "")
+            ).as_posix()
+
+            mutation_name = mutation_function.get("function", "")
+
+            same_file = (
+                filename == mutation_file
+                or filename.endswith("/" + mutation_file)
+                or mutation_file.endswith("/" + filename)
+            )
+
+            same_function = (
+                mutation_name == name
+                or mutation_name.endswith("." + name)
+            )
+
+            if same_file and same_function:
+                mutation_survivors.extend(
+                    mutation_function.get("survived", [])
+                )
+
+        function["mutation_survivors"] = mutation_survivors
+
+    plan = build_test_plan({"valid_python": True, "functions": analyses})
+
+    # Preserve mutation findings when the strategy planner builds its plan.
+    for item in plan:
+        for function in analyses:
+            if (
+                item.get("function") == function.get("function")
+                and item.get("file") == function.get("file")
+            ):
+                item["mutation_survivors"] = function.get(
+                    "mutation_survivors", []
+                )
+                break
+
+    return plan
 
 
 def _write_candidate_tests(env, candidates, output_dir):
-    # Validate and write candidates without overwriting existing files.
+    """Validate and write candidate tests without overwriting files."""
     written = []
     seen_filenames = set()
 
@@ -135,9 +335,11 @@ def _write_candidate_tests(env, candidates, output_dir):
 
         if filename in seen_filenames:
             continue
+
         seen_filenames.add(filename)
 
         valid, problems = validate_test_source(content)
+
         if not valid:
             print(
                 f"Rejected candidate {filename}: "
@@ -181,6 +383,7 @@ def _write_candidate_tests(env, candidates, output_dir):
         result = env.execute(
             _apply_shell_timeout({"command": command})
         )
+
         lines = result.get("output", "").strip().splitlines()
         status = lines[-1] if lines else ""
 
@@ -191,15 +394,15 @@ def _write_candidate_tests(env, candidates, output_dir):
             })
             print(f"Accepted candidate file: {filename}")
         else:
-            print(f"Rejected conflicting or unwritable candidate: {filename}")
+            print(
+                f"Rejected conflicting or unwritable candidate: {filename}"
+            )
 
     return written
 
 
 def _run_generated_tests(env, output_dir):
-    """Run generated tests with optional pytest-timeout and a built-in fallback."""
-    import base64
-    import shlex
+    """Run generated tests with pytest-timeout or a built-in fallback."""
 
     fallback_script = r'''
 import signal
@@ -287,7 +490,6 @@ try:
         ]
     else:
         print("__BUILT_IN_TIMEOUT_FALLBACK__", flush=True)
-
         fallback = sys.argv[2]
         command = [
             sys.executable, "-c", fallback, test_dir
@@ -302,6 +504,7 @@ try:
 
     if result.stdout:
         print(result.stdout, end="")
+
     if result.stderr:
         print(result.stderr, end="", file=sys.stderr)
 
@@ -398,7 +601,7 @@ except subprocess.TimeoutExpired as exc:
 
 
 def _execution_instructions(execution_result):
-    """Convert the initial pytest result into useful agent instructions."""
+    """Convert the initial pytest result into agent instructions."""
     if not execution_result:
         return [
             "No coordinator-managed pytest run was available.",
@@ -413,9 +616,8 @@ def _execution_instructions(execution_result):
         "\nCOORDINATOR-MANAGED INITIAL TEST EXECUTION:",
         f"Initial pytest status: {status}",
         f"Initial pytest exit code: {exit_code}",
-        "The coordinator has already attempted one initial run of the "
-        "generated test suite.",
-        "Inspect the captured output below before deciding what to do.",
+        "The coordinator has already attempted one initial run.",
+        "Inspect the captured output before deciding what to do.",
         "Do not rerun unchanged tests merely to repeat the same result.",
     ]
 
@@ -424,41 +626,38 @@ def _execution_instructions(execution_result):
             "The initial generated suite passed. Preserve valid tests. "
             "You may add further documentation-grounded tests."
         )
+
     elif status == "timeout_or_inconclusive":
         instructions.append(
             "The initial run timed out or was inconclusive. Do not classify "
-            "this as a product bug. Investigate slow or hanging tests and "
-            "avoid repeating the same expensive run."
+            "this as a product bug."
         )
+
     elif status == "execution_error":
         instructions.append(
             "The coordinator could not complete the initial pytest command. "
-            "Treat this as an execution or infrastructure problem until "
-            "resolved, not as evidence of a product bug."
+            "Treat this as an execution or infrastructure problem."
         )
+
     elif status == "failures_or_collection_errors":
         instructions.append(
-            "The initial run reported failures or collection errors. "
-            "Inspect each traceback and identify whether it is caused by "
-            "test syntax, imports, dependencies, invalid arguments, setup, "
-            "or a possible product assertion failure."
+            "Inspect failures and tracebacks. Identify whether they are "
+            "caused by syntax, imports, dependencies, invalid arguments, "
+            "setup, or a possible product assertion failure."
         )
 
     instructions.extend([
-        "For each failing test, inspect the complete relevant traceback.",
-        "Check the public documentation, docstrings, function signature, "
-        "and documented preconditions again before retaining the test.",
+        "For each failing test, inspect the relevant traceback.",
+        "Check public documentation, docstrings, signatures, and "
+        "preconditions before retaining a test.",
         "Import errors, collection errors, syntax errors, missing "
-        "dependencies, and invalid test setup are not confirmed bugs.",
+        "dependencies, and invalid setup are not confirmed bugs.",
         "A reproducible assertion failure on a documented valid input "
-        "may be retained as a potential bug-finding test.",
-        "For Hypothesis failures, inspect the minimized counterexample "
-        "and confirm it satisfies the documented preconditions.",
-        "Remove or correct tests whose assumptions or generated inputs "
-        "are invalid. Do not weaken a valid assertion to make it pass.",
-        "If you modify or add tests, validate them and run only the "
-        "changed tests where practical. Avoid repeating unchanged tests.",
-        "Do not report a bug solely because pytest returned a nonzero status.",
+        "may be a potential bug-finding test.",
+        "Inspect Hypothesis counterexamples and confirm valid preconditions.",
+        "Remove or correct tests whose assumptions or inputs are invalid.",
+        "Do not weaken a valid assertion to make it pass.",
+        "Avoid repeating unchanged tests.",
         "\nINITIAL PYTEST OUTPUT:",
         output or "(No pytest output was captured.)",
     ])
@@ -473,50 +672,76 @@ def _strategy_instructions(
 ):
     """Turn selected workflows and execution results into instructions."""
     instructions = [
-        "Use the following strategy plan to guide which tests you generate.",
+        "Use the following strategy plan to guide test generation.",
         "Only use techniques explicitly selected for each function.",
         "Do not invent undocumented input limits or expected outputs.",
-        "Check function signatures and public APIs before choosing test inputs.",
+        "Check function signatures and public APIs before choosing inputs.",
         "All generated tests must go in tests_new/.",
         "",
         "TEST EXECUTION AND FAILURE TRIAGE:",
-        "Run generated tests and inspect complete relevant pytest output "
-        "and tracebacks.",
+        "Inspect complete relevant pytest output and tracebacks.",
         "Do not automatically classify every failing Hypothesis test as "
         "a product bug.",
-        "A reproducible assertion failure with a valid input and a "
-        "documented property may indicate a genuine bug.",
-        "Inspect Hypothesis's minimized counterexample and confirm that "
-        "the input satisfies the documented preconditions.",
-        "A TypeError or other exception caused by an incompatible generated "
-        "argument, incorrect function signature, or invalid test setup is "
-        "a test-generation problem, not evidence of a product bug.",
+        "Confirm minimized counterexamples satisfy documented preconditions.",
+        "TypeErrors caused by incompatible generated arguments are "
+        "test-generation problems, not product bugs.",
         "Import errors, collection errors, syntax errors, and missing "
-        "dependencies are test infrastructure or generation problems.",
-        "Timeouts, flaky results, and inconclusive runs must not be "
-        "reported as confirmed bugs without further investigation.",
-        "If a failure is caused by an invalid assumption in the test, "
-        "correct or discard that test.",
-        "If the failure is reproducible and the test is valid, retain "
-        "the test as a potential bug-finding test.",
+        "dependencies are infrastructure or generation problems.",
+        "Timeouts and flaky results must not be reported as confirmed bugs.",
         "Never weaken a valid assertion merely to make a test pass.",
         "Do not report a bug solely because a test failed.",
     ]
 
     for item in plan:
         function = item["function"]
+
         instructions.append(f"\nFunction: {function}")
         instructions.append(
             f"Risk: {item['risk']['level']} "
             f"({item['risk']['score']}/10)"
         )
 
+        for specification in item.get("specification_evidence", []):
+            instructions.append(
+                "SPECIFICATION EVIDENCE: "
+                f"{specification.get('docstring') or 'No docstring'}; "
+                f"parameters={specification.get('parameters', [])}; "
+                f"returns={specification.get('returns')}"
+            )
+
+        for boundary in item.get("source_boundary_candidates", []):
+            instructions.append(
+                "SOURCE BOUNDARY SUGGESTION (verify against documentation): "
+                f"{boundary.get('expression')} "
+                f"{boundary.get('operator')} "
+                f"{boundary.get('boundary')}; "
+                f"candidate values={boundary.get('candidates')}"
+            )
+
+        for relation in item.get("metamorphic_suggestions", []):
+            instructions.append(
+                "METAMORPHIC SUGGESTION (requires specification validation): "
+                f"{relation.get('relationship')}; "
+                f"operations={relation.get('operations')}; "
+                f"{relation.get('description')}"
+            )
+
+        for survivor in item.get("mutation_survivors", [])[:5]:
+            instructions.append(
+                "MUTATION TESTING GUIDANCE (not proof of a bug): "
+                f"Line {survivor.get('line')}: "
+                f"{survivor.get('change', 'unknown change')}; "
+                f"status={survivor.get('status', 'unknown')}; "
+                f"code={survivor.get('code', '')}. "
+                "Check documented behavior before writing a test."
+            )
+
         workflows = item.get("generation_workflows", [])
 
         if not workflows:
             instructions.append(
-                "Selected generation techniques: none. Use ordinary "
-                "documentation-grounded example tests."
+                "No specialized generation workflow was selected. "
+                "Use ordinary documentation-grounded example tests."
             )
             continue
 
@@ -526,27 +751,23 @@ def _strategy_instructions(
             if technique == "boundary_value":
                 instructions.append(
                     "BOUNDARY VALUE ANALYSIS: Use only documented numeric "
-                    "boundaries. Respect lower/upper inclusivity and any "
-                    "documented step. Test valid boundary inputs for "
-                    "acceptance. Assert rejection only when the documented "
-                    "exception behaviour is available."
+                    "boundaries. Respect inclusivity and documented steps. "
+                    "Assert rejection only when documented exception "
+                    "behaviour is available."
                 )
 
             elif technique == "equivalence_partitioning":
                 instructions.append(
                     "EQUIVALENCE PARTITIONING: Use representatives from "
-                    "documented equivalence classes. Respect singleton and "
-                    "one-sided ranges. Do not invent expected return values "
-                    "or assume undocumented invalid-input behaviour."
+                    "documented equivalence classes. Do not invent expected "
+                    "outputs or undocumented invalid-input behaviour."
                 )
 
             elif technique == "property_based":
                 instructions.append(
                     "PROPERTY-BASED TESTING: Generate Hypothesis tests only "
                     "for documented properties and compatible signatures. "
-                    "Use supported input strategies. Inspect minimized "
-                    "counterexamples before deciding whether a failure "
-                    "indicates a product bug."
+                    "Inspect minimized counterexamples."
                 )
 
                 for prop in workflow.get("properties", []):
@@ -557,7 +778,7 @@ def _strategy_instructions(
             elif technique == "metamorphic":
                 instructions.append(
                     "METAMORPHIC TESTING: Generate tests only for documented "
-                    "relationships, using valid inputs and meaningful "
+                    "relationships using valid inputs and meaningful "
                     "operation sequences."
                 )
 
@@ -580,14 +801,11 @@ def _strategy_instructions(
             )
 
         instructions.append(
-            "Inspect the initial execution results for these tests. "
-            "Do not create duplicate copies. Correct or discard invalid "
-            "tests only when justified by public documentation and the API."
+            "Inspect their initial execution results. Do not create "
+            "duplicate copies."
         )
 
-    instructions.extend(
-        _execution_instructions(execution_result)
-    )
+    instructions.extend(_execution_instructions(execution_result))
 
     instructions.append(
         "\nDo not apply a technique to a function unless it appears in "
@@ -597,14 +815,16 @@ def _strategy_instructions(
     return "\n".join(instructions)
 
 
-def _apply_shell_timeout(action, timeout_seconds=MAX_SHELL_COMMAND_TIMEOUT_SECONDS):
+def _apply_shell_timeout(
+    action,
+    timeout_seconds=MAX_SHELL_COMMAND_TIMEOUT_SECONDS,
+):
     """Wrap a shell command so its process is terminated at the time limit."""
-    import base64
-
     if not isinstance(action, dict):
         return action
 
     command = action.get("command")
+
     if not isinstance(command, str) or not command.strip():
         return action
 
@@ -632,8 +852,10 @@ process = subprocess.Popen(
 
 try:
     output, _ = process.communicate(timeout=timeout)
+
     if output:
         sys.stdout.write(output)
+
     raise SystemExit(process.returncode)
 
 except subprocess.TimeoutExpired:
@@ -643,6 +865,7 @@ except subprocess.TimeoutExpired:
         process.kill()
 
     output, _ = process.communicate()
+
     if output:
         sys.stdout.write(output)
 
@@ -650,6 +873,7 @@ except subprocess.TimeoutExpired:
         f"__SHELL_COMMAND_TIMEOUT__: command exceeded {timeout} seconds",
         flush=True,
     )
+
     raise SystemExit(124)
 """
 
@@ -668,6 +892,7 @@ except subprocess.TimeoutExpired:
 
     updated_action = dict(action)
     updated_action["command"] = wrapped_command
+
     return updated_action
 
 
@@ -752,20 +977,25 @@ class StrategyAwareAgent(DefaultAgent):
         if self.token_usage_unknown:
             raise _token_limit_exit()
 
-        if self.project_tokens >= MAX_PROJECT_TOKENS:
+        if self.project_tokens >= (
+            MAX_PROJECT_TOKENS - TOKEN_BUDGET_RESERVE
+        ):
             raise _token_limit_exit()
 
         try:
             message = super().query()
+
         except Exception as error:
-            # OpenRouter can attach usage metadata to format-error messages too.
             error_messages = getattr(error, "messages", [])
+
             if error_messages:
                 used = _extract_token_usage(error_messages[0])
+
                 if used is None:
                     self.token_usage_unknown = True
                 else:
                     self.project_tokens += used
+
             raise
 
         used = _extract_token_usage(message)
@@ -775,6 +1005,7 @@ class StrategyAwareAgent(DefaultAgent):
             raise _token_limit_exit()
 
         self.project_tokens += used
+
         print(
             f"Project token usage: "
             f"{self.project_tokens:,}/{MAX_PROJECT_TOKENS:,}"
@@ -788,14 +1019,17 @@ class StrategyAwareAgent(DefaultAgent):
     def execute_actions(self, message):
         """Execute model commands with the assignment shell timeout."""
         actions = message.get("extra", {}).get("actions", [])
+
         limited_actions = [
             _apply_shell_timeout(action)
             for action in actions
         ]
+
         outputs = [
             self.env.execute(action)
             for action in limited_actions
         ]
+
         return self.add_messages(
             *self.model.format_observation_messages(
                 message,
@@ -815,6 +1049,7 @@ def solve(task, model, env) -> None:
         strategy_plan = _get_project_analysis(
             env, task.package
         )[:20]
+
     except Exception as error:
         strategy_plan = []
         print(f"Strategy analysis warning: {error}")
@@ -823,12 +1058,13 @@ def solve(task, model, env) -> None:
     execution_result = None
 
     try:
-        # Reserve room for tests the model may discover independently.
         requested_max_tests = max(0, int(task.max_tests))
+
         effective_max_tests = min(
             MAX_SUBMITTED_TESTS,
             requested_max_tests,
         )
+
         candidate_limit = min(30, effective_max_tests)
 
         generated_candidates = generate_candidate_tests(
@@ -849,17 +1085,17 @@ def solve(task, model, env) -> None:
 
         generated_candidates = written_candidates
 
-        # Run the generated suite once before the model begins its
-        # broader documentation-grounded testing work.
         if generated_candidates:
             execution_result = _run_generated_tests(
                 env,
                 task.new_tests_dir,
             )
+
             print(
                 "Initial generated-test execution: "
                 f"{execution_result['status']}"
             )
+
         else:
             print(
                 "No strategy-specific candidates were written; "
@@ -868,12 +1104,14 @@ def solve(task, model, env) -> None:
 
     except Exception as error:
         generated_candidates = []
+
         execution_result = {
             "status": "execution_error",
             "output": str(error),
             "exit_code": None,
             "per_test_timeout": "unknown",
         }
+
         print(f"Candidate preparation warning: {error}")
 
     agent = StrategyAwareAgent(
@@ -902,9 +1140,11 @@ def solve(task, model, env) -> None:
             max_tests=effective_max_tests,
             tools=task.tools,
         )
+
     finally:
         try:
             _cleanup_generated_tests(env, task.new_tests_dir)
+
         except Exception as error:
             print(f"Final test validation warning: {error}")
 
@@ -914,6 +1154,7 @@ def solve(task, model, env) -> None:
                 task.new_tests_dir,
                 min(MAX_SUBMITTED_TESTS, effective_max_tests),
             )
+
         except Exception as error:
             print(f"Final test-count enforcement warning: {error}")
 
@@ -994,10 +1235,9 @@ def _enforce_test_count(env, output_dir, maximum=MAX_SUBMITTED_TESTS):
     print(f"Final test submission count: {count}/{maximum}")
     return count
 
+
 def _cleanup_generated_tests(env, output_dir):
     """Remove unsafe or structurally invalid generated test files."""
-    import json
-
     listing_code = (
         "import base64, json; "
         "from pathlib import Path; "
@@ -1021,10 +1261,12 @@ def _cleanup_generated_tests(env, output_dir):
     })
 
     output = result.get("output", "").strip()
+
     try:
         files = json.loads(
             base64.b64decode(output.splitlines()[-1]).decode("utf-8")
         )
+
     except Exception as error:
         raise RuntimeError(
             "Could not safely inspect generated test files."
@@ -1034,6 +1276,7 @@ def _cleanup_generated_tests(env, output_dir):
 
     for item in files:
         filename = item.get("name", "")
+
         safe_name = (
             isinstance(filename, str)
             and filename.startswith("test_")
@@ -1051,13 +1294,16 @@ def _cleanup_generated_tests(env, output_dir):
             content = base64.b64decode(
                 item["content"], validate=True
             ).decode("utf-8")
+
         except Exception:
             rejected.append(filename)
             continue
 
         valid, problems = validate_test_source(content)
+
         if not valid:
             rejected.append(filename)
+
             print(
                 f"Removing invalid test {filename}: "
                 + "; ".join(problems)
@@ -1076,6 +1322,7 @@ def _cleanup_generated_tests(env, output_dir):
             "(directory / n).is_symlink())]; "
             "print('Removed', len(names), 'invalid test file(s)')"
         )
+
         removal = env.execute({
             "command": (
                 "python -c "
@@ -1086,13 +1333,14 @@ def _cleanup_generated_tests(env, output_dir):
                 + " ".join(shlex.quote(n) for n in rejected)
             )
         })
+
         print(removal.get("output", ""))
 
     accepted_count = len(files) - len(rejected)
+
     print(
         f"Generated-test validation: {accepted_count} accepted, "
         f"{len(rejected)} removed."
     )
+
     return accepted_count
-
-
