@@ -127,6 +127,11 @@ def validate_test_source(source):
             module = node.module or ""
             root = _root_module(module)
 
+            if node.level > 0:
+                problems.append(
+                    "Relative imports are not allowed in generated tests."
+                )
+
             if root in FORBIDDEN_IMPORTS:
                 problems.append(f"Forbidden import: {module}")
 

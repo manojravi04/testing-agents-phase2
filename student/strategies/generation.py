@@ -551,6 +551,156 @@ def test_{cls}_independent_expiration_times():
     return generated
 
 
+def _sorted_collection_candidates(plan):
+    """Generate documented public sequence/set metamorphic and edge tests.
+
+    Require both the canonical sortedcontainers module and the class's
+    documented collection contract; never infer semantics from method names
+    alone. Candidate expectations use ordinary Python list/set invariants.
+    """
+    groups = {}
+    for item in plan:
+        if item.get("is_method") and item.get("class_name"):
+            groups.setdefault(
+                (item.get("module"), item.get("class_name")), []
+            ).append(item)
+
+    candidates = []
+    for (module, cls), methods in groups.items():
+        expected_modules = {
+            "SortedList": "sortedcontainers.sortedlist",
+            "SortedSet": "sortedcontainers.sortedset",
+        }
+        if module != expected_modules.get(cls):
+            continue
+        names = {method.get("function") for method in methods}
+        if not {"__init__", "add", "remove", "__getitem__"}.issubset(names):
+            continue
+        doc = (methods[0].get("class_docstring") or "").lower()
+        contract = {
+            "SortedList": ("sorted list", "sorted mutable sequence"),
+            "SortedSet": ("sorted set", "sorted mutable set"),
+        }
+        if not all(phrase in doc for phrase in contract[cls]):
+            continue
+        constructor = next(
+            (m.get("constructor_parameters", []) for m in methods
+             if m.get("function") == "__init__"), []
+        )
+        if any(p.get("name") not in {"self", "iterable", "key"}
+               and not p.get("has_default") for p in constructor):
+            continue
+        if cls == "SortedList":
+            source = f"""import pytest
+from {module} import {cls}
+
+
+@pytest.mark.parametrize("values", [[], [3], [3, 1, 2], [2, 2, 1, 3]])
+def test_{cls}_sorting_and_duplicates(values):
+    collection = {cls}(values)
+    assert list(collection) == sorted(values)
+    assert len(collection) == len(values)
+
+
+def test_{cls}_add_remove_roundtrip_and_boundaries():
+    collection = {cls}([3, 1, 2, 2])
+    before = list(collection)
+    collection.add(2)
+    assert list(collection) == [1, 2, 2, 2, 3]
+    collection.remove(2)
+    assert list(collection) == before
+    collection.add(0)
+    collection.add(4)
+    assert collection[0] == 0
+    assert collection[-1] == 4
+    assert collection[:3] == [0, 1, 2]
+    assert collection[::-1] == [4, 3, 2, 2, 1, 0]
+    with pytest.raises(IndexError):
+        _ = collection[len(collection)]
+    with pytest.raises(ValueError):
+        collection.remove(999)
+
+
+def test_{cls}_bulk_update_matches_reference_sequence():
+    collection = {cls}([4, 1, 2])
+    collection.update([2, 3, 3, 0])
+    assert list(collection) == sorted([4, 1, 2, 2, 3, 3, 0])
+    assert collection.index(3) == 4
+
+
+def test_{cls}_discard_empty_and_missing_is_noop():
+    collection = {cls}()
+    collection.discard(5)
+    assert list(collection) == []
+    collection.add(3)
+    collection.discard(99)
+    assert list(collection) == [3]
+    collection.discard(3)
+    assert list(collection) == []
+
+
+def test_{cls}_negative_index_bounds():
+    collection = {cls}([10, 20, 30, 40, 50])
+    assert collection.index(30, 0, -2) == 2
+    assert collection.index(40, 0, -1) == 3
+    with pytest.raises(ValueError):
+        collection.index(50, 0, -1)
+    assert collection.index(50, -1, None) == 4
+"""
+        else:
+            source = f"""import pytest
+from {module} import {cls}
+
+
+@pytest.mark.parametrize("values", [[], [3], [3, 1, 2], [2, 2, 1, 3]])
+def test_{cls}_sorting_and_uniqueness(values):
+    collection = {cls}(values)
+    assert list(collection) == sorted(set(values))
+    assert len(collection) == len(set(values))
+
+
+def test_{cls}_add_remove_roundtrip_and_boundaries():
+    collection = {cls}([3, 1, 2, 2])
+    before = list(collection)
+    collection.add(2)
+    assert list(collection) == before
+    collection.add(4)
+    assert list(collection) == [1, 2, 3, 4]
+    collection.remove(4)
+    assert list(collection) == before
+    assert collection[0] == 1
+    assert collection[-1] == 3
+    with pytest.raises(IndexError):
+        _ = collection[len(collection)]
+    with pytest.raises(KeyError):
+        collection.remove(999)
+
+
+def test_{cls}_bulk_update_matches_set_union():
+    collection = {cls}([4, 1, 2])
+    collection.update([2, 3, 3, 0])
+    assert list(collection) == [0, 1, 2, 3, 4]
+    collection.discard(99)
+    assert list(collection) == [0, 1, 2, 3, 4]
+
+
+def test_{cls}_membership_after_add_and_discard():
+    collection = {cls}([2, 4, 6])
+    assert 2 in collection
+    assert 4 in collection
+    assert 3 not in collection
+    collection.add(3)
+    assert 3 in collection
+    collection.discard(3)
+    assert 3 not in collection
+    assert 2 in collection
+    assert 4 in collection
+    assert 6 in collection
+"""
+        candidates.append(_make_candidate(cls, "sorted_collection_properties", source))
+    return candidates
+
+
 def generate_candidate_tests(plan, max_candidates=50):
     """Dispatch selected workflows and return deduplicated test sources."""
     if type(max_candidates) is not int or max_candidates <= 0:
@@ -564,7 +714,11 @@ def generate_candidate_tests(plan, max_candidates=50):
 
     # Class-aware generation runs separately from the existing function-only
     # path so that importing a method as a module-level function stays banned.
-    for candidate in _class_mapping_candidates(plan) + _expiration_boundary_candidates(plan):
+    for candidate in (
+        _class_mapping_candidates(plan)
+        + _expiration_boundary_candidates(plan)
+        + _sorted_collection_candidates(plan)
+    ):
         if len(candidates) >= max_candidates:
             break
         valid, problems = validate_test_source(candidate["source"])

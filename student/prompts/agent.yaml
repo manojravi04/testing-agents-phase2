@@ -9,7 +9,7 @@ system_template: |
   about implementation details. Keep shell output short.
 
 instance_template: |
-  # Task: find bugs in {{project}}
+  - Never use relative imports in generated tests. Import directly from the public package.\n  # Task: find bugs in {{project}}
 
   {{summary}}
 

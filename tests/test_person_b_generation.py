@@ -200,3 +200,58 @@ def test_rejects_unrelated_time_based_class():
     plan = _plan_from_source(source, 'unrelated')
     assert not [c for c in generate_candidate_tests(plan)
                 if c['technique'] == 'class_expiration_boundary']
+
+
+def test_generates_sorted_collection_cases_for_documented_classes(tmp_path):
+    from sortedcontainers import SortedList, SortedSet
+    for cls in (SortedList, SortedSet):
+        path = Path(__import__(cls.__module__, fromlist=[cls.__name__]).__file__)
+        plan = _plan_from_source(path.read_text(), cls.__module__, file=str(path))
+        candidates = [c for c in generate_candidate_tests(plan, max_candidates=100)
+                      if c["technique"] == "sorted_collection_properties"]
+        assert any(c["function"] == cls.__name__ for c in candidates)
+        for candidate in candidates:
+            valid, issues = validate_test_source(candidate["source"])
+            assert valid, issues
+            (tmp_path / candidate["filename"]).write_text(candidate["source"])
+    assert pytest.main(["-q", "--import-mode=importlib", str(tmp_path)]) == 0
+
+
+def test_does_not_generate_sorted_tests_for_unrelated_class():
+    source = """class SortedList:
+    \"\"\"Sorted list is a sorted mutable sequence.\"\"\"
+    def __init__(self, iterable=None): pass
+    def add(self, value): pass
+    def remove(self, value): pass
+    def __getitem__(self, index): return 123
+"""
+    plan = _plan_from_source(source, "unrelated.sortedlist")
+    assert not [c for c in generate_candidate_tests(plan)
+                if c["technique"] == "sorted_collection_properties"]
+
+
+def test_sorted_list_boundary_cases_are_generated():
+    import sortedcontainers.sortedlist as module
+    path = Path(module.__file__)
+    plan = _plan_from_source(path.read_text(), module.__name__, file=str(path))
+    candidates = [c for c in generate_candidate_tests(plan, max_candidates=100)
+                  if c['function'] == 'SortedList'
+                  and c['technique'] == 'sorted_collection_properties']
+    assert len(candidates) == 1
+    source = candidates[0]['source']
+    assert 'def test_SortedList_discard_empty_and_missing_is_noop' in source
+    assert 'def test_SortedList_negative_index_bounds' in source
+    assert validate_test_source(source)[0]
+
+
+def test_sorted_set_membership_transition_is_generated():
+    import sortedcontainers.sortedset as module
+    path = Path(module.__file__)
+    plan = _plan_from_source(path.read_text(), module.__name__, file=str(path))
+    candidates = [c for c in generate_candidate_tests(plan, max_candidates=100)
+                  if c['function'] == 'SortedSet'
+                  and c['technique'] == 'sorted_collection_properties']
+    assert len(candidates) == 1
+    source = candidates[0]['source']
+    assert 'def test_SortedSet_membership_after_add_and_discard' in source
+    assert validate_test_source(source)[0]
