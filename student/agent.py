@@ -286,10 +286,13 @@ def _get_project_analysis(env, package):
                 or mutation_file.endswith("/" + filename)
             )
 
-            same_function = (
-                mutation_name == name
-                or mutation_name.endswith("." + name)
+            class_name = function.get("class_name")
+            qualified_name = (
+                f"{class_name}.{name}" if class_name else name
             )
+
+            # Require the correct class, not just a shared method name.
+            same_function = mutation_name == qualified_name
 
             if same_file and same_function:
                 mutation_survivors.extend(
@@ -324,7 +327,8 @@ def _get_project_analysis(env, package):
         f"{sum(bool(item.get('specification_evidence')) for item in plan)} documented APIs, "
         f"{sum(len(item.get('source_boundary_candidates', [])) for item in plan)} source boundaries, "
         f"{sum(len(item.get('metamorphic_suggestions', [])) for item in plan)} metamorphic suggestions; "
-        f"{sum(len(item.get('generation_workflows', [])) for item in plan)} ready workflows."
+        f"{sum(len(item.get('generation_workflows', [])) for item in plan)} ready workflows; "
+        f"{sum(len(item.get('mutation_survivors', [])) for item in plan)} matched mutation survivors."
     )
 
     return plan
@@ -759,12 +763,56 @@ def _strategy_instructions(
                 "Check documented behavior before writing a test."
             )
 
+            change = survivor.get("change", "")
+
+            if any(op in change for op in ("< -> <=", "<= -> <", "> -> >=", ">= -> >")):
+                instructions.append(
+                    "MUTATION TARGET: Exercise the exact documented "
+                    "boundary and nearby valid values."
+                )
+            elif "in -> not in" in change or "not in -> in" in change:
+                instructions.append(
+                    "MUTATION TARGET: Check both present and absent "
+                    "members, including state changes after insertion "
+                    "and removal when supported."
+                )
+            elif "and -> or" in change or "or -> and" in change:
+                instructions.append(
+                    "MUTATION TARGET: Exercise independently true and "
+                    "false conditions using documented input states."
+                )
+            elif any(
+                mutation in change
+                for mutation in (
+                    "+= -> -=",
+                    "-= -> +=",
+                    "+ -> -",
+                    "- -> +",
+                    "* -> /",
+                    "/ -> *",
+                )
+            ):
+                instructions.append(
+                    "MUTATION TARGET: Exercise accumulation over "
+                    "multiple elements with independently established "
+                    "expected results."
+                )
+            elif "not ->" in change:
+                instructions.append(
+                    "MUTATION TARGET: Check both sides of the negated "
+                    "condition through supported public operations."
+                )
+
         workflows = item.get("generation_workflows", [])
 
         if not workflows:
             instructions.append(
-                "No specialized generation workflow was selected. "
-                "Use ordinary documentation-grounded example tests."
+                "No deterministic generation workflow is ready. "
+                "You may still use specification evidence, boundary "
+                "suggestions, and metamorphic relationships to design "
+                "tests after verifying the public API contract. "
+                "Do not treat source comparisons or method names "
+                "alone as proof of expected behavior."
             )
             continue
 
@@ -831,8 +879,11 @@ def _strategy_instructions(
     instructions.extend(_execution_instructions(execution_result))
 
     instructions.append(
-        "\nDo not apply a technique to a function unless it appears in "
-        "that function's selected generation workflows."
+        "\nGeneration workflows indicate which techniques can be "
+        "generated automatically. For additional AI-generated tests, "
+        "use supported specification evidence and validated testing "
+        "relationships even if no deterministic workflow is ready. "
+        "Never invent expected results, exceptions, or preconditions."
     )
 
     return "\n".join(instructions)
@@ -1062,6 +1113,140 @@ class StrategyAwareAgent(DefaultAgent):
         )
 
 
+
+def _restore_protected_tests(env, output_dir, sources):
+    """Put back accepted deterministic tests after model commands finish."""
+    if not sources:
+        return 0
+    payload = base64.b64encode(json.dumps(sources).encode()).decode()
+    script = """
+import base64, json, os, sys, tempfile
+from pathlib import Path
+folder = Path(sys.argv[1])
+data = json.loads(base64.b64decode(sys.argv[2]).decode())
+folder.mkdir(parents=True, exist_ok=True)
+for name, content in data.items():
+    if (not isinstance(name, str) or not name.startswith('test_agent_')
+            or not name.endswith('.py') or '/' in name or chr(92) in name
+            or not isinstance(content, str)):
+        raise ValueError('Unsafe protected candidate')
+    handle, temporary = tempfile.mkstemp(prefix='.restore-', dir=folder)
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as stream:
+            stream.write(content)
+        os.replace(temporary, folder / name)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+print('RESTORED:' + str(len(data)))
+"""
+    result = env.execute(_apply_shell_timeout({"command":
+        "python -c " + shlex.quote(script)
+        + " " + shlex.quote(str(output_dir))
+        + " " + shlex.quote(payload)
+    }))
+    output = result.get("output", "")
+    rc = result.get("returncode", result.get("exit_code"))
+    if rc not in (None, 0) or f"RESTORED:{len(sources)}" not in output:
+        raise RuntimeError("Protected test restoration failed: " + output[-1500:])
+    print(f"Restored {len(sources)} original deterministic test files.")
+    return len(sources)
+
+def _filter_ai_tests_against_reference(env, output_dir, protected_sources):
+    """Reject AI tests failing on the reference, only if protected tests pass."""
+    if not protected_sources:
+        print("AI reference filter skipped: no protected baseline.")
+        return []
+
+    script = r'''
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+protected = set(json.loads(sys.argv[2]))
+if not directory.is_dir():
+    print('PHASE13_JSON:' + json.dumps({'status': 'skipped', 'reason': 'missing directory'}))
+    raise SystemExit(0)
+protected_paths = []
+for name in sorted(protected):
+    if (not name.startswith('test_agent_') or not name.endswith('.py')
+            or '/' in name or chr(92) in name
+            or not (directory / name).is_file()
+            or (directory / name).is_symlink()):
+        print('PHASE13_JSON:' + json.dumps({'status': 'skipped', 'reason': 'missing protected test'}))
+        raise SystemExit(0)
+    protected_paths.append(str(directory / name))
+
+def run_pytest(paths, seconds):
+    try:
+        result = subprocess.run(
+            [sys.executable, '-m', 'pytest', '-q', '--tb=short',
+             '--disable-warnings', '-p', 'no:cacheprovider', *paths],
+            capture_output=True, text=True, timeout=seconds,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.returncode
+
+# No test is removed unless the known deterministic baseline passes.
+baseline_status = run_pytest(protected_paths, 65)
+if baseline_status != 0:
+    print('PHASE13_JSON:' + json.dumps({
+        'status': 'skipped', 'reason': 'protected baseline not passing',
+        'baseline_exit_code': baseline_status,
+    }))
+    raise SystemExit(0)
+removed, kept, uncertain = [], [], []
+for candidate in sorted(directory.glob('test_*.py')):
+    if candidate.name in protected or candidate.is_symlink():
+        continue
+    status = run_pytest([str(candidate)], 35)
+    if status == 0:
+        kept.append(candidate.name)
+    elif status == 1:
+        candidate.unlink()
+        removed.append(candidate.name)
+    else:
+        uncertain.append(candidate.name)
+print('PHASE13_JSON:' + json.dumps({
+    'status': 'checked', 'removed': removed, 'kept': kept,
+    'uncertain': uncertain,
+}))
+'''
+    command = (
+        'python -c ' + shlex.quote(script)
+        + ' ' + shlex.quote(str(output_dir))
+        + ' ' + shlex.quote(json.dumps(sorted(protected_sources)))
+    )
+    result = env.execute(_apply_shell_timeout({'command': command}))
+    output = result.get('output', '')
+    marker = 'PHASE13_JSON:'
+    payload = next(
+        (line.partition(marker)[2] for line in reversed(output.splitlines())
+         if line.startswith(marker)),
+        None,
+    )
+    if payload is None:
+        print('AI reference filter skipped: no usable result.')
+        return []
+    try:
+        report = json.loads(payload)
+    except (TypeError, ValueError):
+        print('AI reference filter skipped: malformed result.')
+        return []
+    if report.get('status') != 'checked':
+        print('AI reference filter skipped:', report.get('reason', 'unknown'))
+        return []
+    removed = report.get('removed', [])
+    print(f'AI reference filter removed {len(removed)} failing file(s); '
+          f'kept {len(report.get("kept", []))} passing file(s); '
+          f'{len(report.get("uncertain", []))} uncertain file(s).')
+    for name in removed:
+        print('Removed reference-failing AI test:', name)
+    return removed
+
 def solve(task, model, env) -> None:
     """Run the strategy-aware testing agent."""
     prompts = yaml.safe_load(
@@ -1072,7 +1257,23 @@ def solve(task, model, env) -> None:
         # Keep full analysis available to deterministic generators. The first
         # 20 entries only limit the context sent to the language model.
         analysis_plan = _get_project_analysis(env, task.package)
-        strategy_plan = analysis_plan[:20]
+        # Prioritize documented, actionable testing evidence for the AI.
+        # Keep the complete plan for deterministic test generation.
+        strategy_plan = sorted(
+            analysis_plan,
+            key=lambda item: (
+                bool(item.get("specification_evidence")),
+                bool(item.get("source_boundary_candidates")),
+                bool(item.get("metamorphic_suggestions")),
+                sum(
+                    survivor.get("status") == "uncovered"
+                    for survivor in item.get("mutation_survivors", [])
+                ),
+                len(item.get("mutation_survivors", [])),
+                item.get("risk", {}).get("score", 0),
+            ),
+            reverse=True,
+        )[:20]
 
     except Exception as error:
         analysis_plan = []
@@ -1080,6 +1281,7 @@ def solve(task, model, env) -> None:
         print(f"Strategy analysis warning: {error}")
 
     generated_candidates = []
+    protected_sources = {}
     execution_result = None
 
     try:
@@ -1097,6 +1299,8 @@ def solve(task, model, env) -> None:
             max_candidates=candidate_limit,
         )
 
+        original_candidates = generated_candidates
+
         written_candidates = _write_candidate_tests(
             env,
             generated_candidates,
@@ -1109,6 +1313,12 @@ def solve(task, model, env) -> None:
         )
 
         generated_candidates = written_candidates
+        accepted = {item['filename'] for item in written_candidates}
+        protected_sources = {
+            item['filename']: item['source']
+            for item in original_candidates
+            if item.get('filename') in accepted
+        }
 
         if generated_candidates:
             execution_result = _run_generated_tests(
@@ -1168,10 +1378,22 @@ def solve(task, model, env) -> None:
 
     finally:
         try:
+            _restore_protected_tests(env, task.new_tests_dir, protected_sources)
+        except Exception as error:
+            print(f'Protected test restoration warning: {error}')
+
+        try:
             _cleanup_generated_tests(env, task.new_tests_dir)
 
         except Exception as error:
             print(f"Final test validation warning: {error}")
+
+        try:
+            _filter_ai_tests_against_reference(
+                env, task.new_tests_dir, protected_sources
+            )
+        except Exception as error:
+            print(f'AI reference filter warning: {error}')
 
         try:
             _enforce_test_count(

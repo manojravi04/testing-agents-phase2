@@ -701,6 +701,95 @@ def test_{cls}_membership_after_add_and_discard():
     return candidates
 
 
+def _sorted_key_collection_candidates(plan):
+    """Generate documented key-aware list tests using reference collections."""
+    groups = {}
+    for item in plan:
+        if item.get("is_method") and item.get("class_name"):
+            groups.setdefault(
+                (item.get("module"), item.get("class_name")), []
+            ).append(item)
+
+    generated = []
+    for (module, cls), methods in groups.items():
+        if module != "sortedcontainers.sortedlist" or cls != "SortedKeyList":
+            continue
+        names = {item.get("function") for item in methods}
+        required = {"__init__", "add", "discard", "count", "__contains__", "irange_key"}
+        if not required.issubset(names):
+            continue
+        init = next(m for m in methods if m.get("function") == "__init__")
+        doc = (init.get("class_docstring") or "").lower()
+        if "sorted-key list" not in doc or "key function" not in doc:
+            continue
+        parameters = init.get("constructor_parameters") or []
+        if not any(p.get("name") == "key" for p in parameters):
+            continue
+        if any(p.get("name") not in {"self", "iterable", "key"}
+               and not p.get("has_default") for p in parameters):
+            continue
+
+        source = '''from sortedcontainers import SortedKeyList, SortedList
+
+
+def test_SortedKeyList_membership_transitions():
+    values = SortedKeyList([-4, 2, 5], key=abs)
+    assert -4 in values
+    assert 4 not in values
+    values.add(4)
+    assert 4 in values
+    assert -4 in values
+    values.discard(4)
+    assert 4 not in values
+    assert -4 in values
+    values.discard(100)
+    assert sorted(values) == [-4, 2, 5]
+
+
+def test_SortedKeyList_count_and_duplicates():
+    values = SortedKeyList([3, -3, 3, 2], key=abs)
+    assert values.count(3) == 2
+    assert values.count(-3) == 1
+    assert values.count(99) == 0
+    values.discard(3)
+    assert values.count(3) == 1
+    values.discard(3)
+    assert values.count(3) == 0
+    assert values.count(-3) == 1
+
+
+def test_SortedKeyList_irange_key_boundaries():
+    data = [-7, -3, -2, 1, 2, 4, 7]
+    values = SortedKeyList(data, key=abs)
+    expected = sorted(data, key=abs)
+    assert list(values.irange_key(2, 4)) == [
+        x for x in expected if 2 <= abs(x) <= 4
+    ]
+    assert list(values.irange_key(2, 4, inclusive=(False, False))) == [
+        x for x in expected if 2 < abs(x) < 4
+    ]
+    assert list(values.irange_key(5, 5)) == []
+
+
+def test_SortedList_pop_and_discard_against_list():
+    data = [9, 1, 7, 3, 5, 3, 8]
+    values = SortedList(data)
+    expected = sorted(data)
+    for index in (-1, 0, 2):
+        assert values.pop(index) == expected.pop(index)
+        assert list(values) == expected
+    values.discard(3)
+    expected.remove(3)
+    assert list(values) == expected
+    values.discard(999)
+    assert list(values) == expected
+'''
+        generated.append(_make_candidate(
+            cls, "sorted_key_collection_properties", source
+        ))
+    return generated
+
+
 def generate_candidate_tests(plan, max_candidates=50):
     """Dispatch selected workflows and return deduplicated test sources."""
     if type(max_candidates) is not int or max_candidates <= 0:
@@ -718,6 +807,7 @@ def generate_candidate_tests(plan, max_candidates=50):
         _class_mapping_candidates(plan)
         + _expiration_boundary_candidates(plan)
         + _sorted_collection_candidates(plan)
+        + _sorted_key_collection_candidates(plan)
     ):
         if len(candidates) >= max_candidates:
             break

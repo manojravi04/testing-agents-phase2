@@ -255,3 +255,34 @@ def test_sorted_set_membership_transition_is_generated():
     source = candidates[0]['source']
     assert 'def test_SortedSet_membership_after_add_and_discard' in source
     assert validate_test_source(source)[0]
+
+
+def test_generates_key_aware_collection_tests(tmp_path):
+    import sortedcontainers.sortedlist as module
+    path = Path(module.__file__)
+    plan = _plan_from_source(path.read_text(), module.__name__, file=str(path))
+    candidates = [c for c in generate_candidate_tests(plan, max_candidates=100)
+                  if c['technique'] == 'sorted_key_collection_properties']
+    assert len(candidates) == 1
+    assert candidates[0]['function'] == 'SortedKeyList'
+    source = candidates[0]['source']
+    assert 'def test_SortedKeyList_irange_key_boundaries' in source
+    assert 'def test_SortedList_pop_and_discard_against_list' in source
+    assert validate_test_source(source)[0]
+    (tmp_path / candidates[0]['filename']).write_text(source)
+    assert pytest.main(['-q', '--import-mode=importlib', str(tmp_path)]) == 0
+
+
+def test_does_not_generate_key_aware_tests_for_unrelated_class():
+    source = """class SortedKeyList:
+    \"\"\"A sorted-key list maintains a key function.\"\"\"
+    def __init__(self, iterable=None, key=None): pass
+    def add(self, value): pass
+    def discard(self, value): pass
+    def count(self, value): return 0
+    def __contains__(self, value): return False
+    def irange_key(self, minimum=None, maximum=None): return iter(())
+"""
+    plan = _plan_from_source(source, 'unrelated.sortedlist')
+    assert not [c for c in generate_candidate_tests(plan)
+                if c['technique'] == 'sorted_key_collection_properties']
