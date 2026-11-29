@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Identify potential metamorphic relationships in Python APIs.
+
+Usage:
+    metamorphic_testing [path]
+
+Finds related public operations that could support metamorphic tests.
+Outputs JSON suggestions, not executable tests.
+"""
+
+import argparse
+import ast
+import json
+from pathlib import Path
+
+
+RELATIONSHIPS = [
+    {
+        "name": "add_remove_inverse",
+        "first": {"add", "append", "insert"},
+        "second": {"remove", "discard", "delete"},
+        "description": (
+            "Adding an element and then removing that same element "
+            "may restore the original collection."
+        ),
+    },
+    {
+        "name": "encode_decode_roundtrip",
+        "first": {"encode", "serialize", "dump"},
+        "second": {"decode", "deserialize", "load"},
+        "description": (
+            "Encoding and then decoding a value may preserve "
+            "its original meaning."
+        ),
+    },
+    {
+        "name": "push_pop_inverse",
+        "first": {"push"},
+        "second": {"pop"},
+        "description": (
+            "Pushing an item and then popping it may restore "
+            "the original stack."
+        ),
+    },
+    {
+        "name": "set_get_consistency",
+        "first": {"set", "put", "store"},
+        "second": {"get", "retrieve", "fetch"},
+        "description": (
+            "Storing a value and then retrieving the same key "
+            "should return that value when documented."
+        ),
+    },
+]
+
+
+def inspect_file(path):
+    """Find public method pairs in classes."""
+    try:
+        tree = ast.parse(
+            path.read_text(encoding="utf-8"),
+            filename=str(path),
+        )
+    except (SyntaxError, UnicodeError, OSError):
+        return []
+
+    results = []
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+
+        if node.name.startswith("_"):
+            continue
+
+        methods = {
+            item.name: item
+            for item in node.body
+            if isinstance(
+                item, (ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and not item.name.startswith("_")
+        }
+
+        for relationship in RELATIONSHIPS:
+            first_matches = sorted(
+                set(methods) & relationship["first"]
+            )
+            second_matches = sorted(
+                set(methods) & relationship["second"]
+            )
+
+            for first in first_matches:
+                for second in second_matches:
+                    results.append({
+                        "class": node.name,
+                        "relationship": relationship["name"],
+                        "operations": [first, second],
+                        "description": relationship["description"],
+                        "evidence": "method_names",
+                        "requires_spec_validation": True,
+                        "lines": [
+                            methods[first].lineno,
+                            methods[second].lineno,
+                        ],
+                    })
+
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Identify possible metamorphic test relations."
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Python file or package directory in the workspace",
+    )
+    args = parser.parse_args()
+
+    workspace = Path.cwd().resolve()
+    target = (workspace / args.path).resolve()
+
+    if not target.is_relative_to(workspace):
+        parser.error("Path must remain inside the workspace")
+
+    if not target.exists():
+        parser.error("Specified path does not exist")
+
+    if target.is_file():
+        files = [target] if target.suffix == ".py" else []
+    else:
+        files = sorted(target.rglob("*.py"))
+
+    output = {
+        "status": "success",
+        "results": [],
+        "warnings": [],
+    }
+
+    for file in files:
+        if any(
+            part in {
+                "tests", "tests_new", "__pycache__", ".venv"
+            }
+            for part in file.relative_to(workspace).parts
+        ):
+            continue
+
+        relationships = inspect_file(file)
+
+        if relationships:
+            output["results"].append({
+                "file": str(file.relative_to(workspace)),
+                "relationships": relationships,
+            })
+
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()
