@@ -1,6 +1,7 @@
 """Strategy-coordinated software testing agent."""
 
 import base64
+import re
 import json
 import shlex
 from pathlib import Path
@@ -21,7 +22,16 @@ PER_TEST_TIMEOUT_SECONDS = 10
 MAX_TEST_SUITE_TIMEOUT_SECONDS = 300
 TEST_SUITE_TIMEOUT_SECONDS = 110
 MAX_PROJECT_TOKENS = 400_000
-TOKEN_BUDGET_RESERVE = 50_000
+
+# Mutation analysis: calls of `mutants` (about 85 s each) until all mutants are judged.
+MUTANTS_MAX_CALLS = 4
+
+# Failing-test check: at most this many failing tests are reviewed by the model,
+# each in its own short conversation, while at least VERIFY_MIN_TOKENS are left.
+VERIFY_MAX_TESTS = 12
+VERIFY_MIN_TOKENS = 7_000
+VERIFY_MAX_COMPLETION = 3_000
+TOKEN_BUDGET_RESERVE = 70_000  # leaves room for _verify_failing_tests
 MAX_TEST_OUTPUT_CHARS = 20000
 
 
@@ -62,12 +72,20 @@ def _run_mutation_analysis(env, package):
     command = (
         f"python {shlex.quote(str(tool_path))} "
         f"--target {shlex.quote(package)} "
-        "--time 20 --top 12 --json"
+        "--time 80 --top 12 --json"
     )
 
     try:
-        result = env.execute({"command": command})
-        output = result.get("output", "")
+        # Results are cached between calls, so each call judges more mutants.
+        for _ in range(MUTANTS_MAX_CALLS):
+            result = env.execute({"command": command})
+            output = result.get("output", "")
+            try:
+                progress = json.loads(output)
+            except ValueError:
+                break
+            if progress.get("tested", 0) >= progress.get("mutants", 0):
+                break
 
         if not output:
             print("Mutation analysis returned no output; skipping.")
@@ -1046,8 +1064,8 @@ def solve(task, model, env) -> None:
     )
 
     try:
-        strategy_plan = _get_project_analysis(
-            env, task.package
+        strategy_plan = _prioritise_by_mutants(
+            _get_project_analysis(env, task.package)
         )[:20]
 
     except Exception as error:
@@ -1143,6 +1161,14 @@ def solve(task, model, env) -> None:
 
     finally:
         try:
+            _run_postcheck(env, task)
+            if _verify_failing_tests(model, env, task):
+                _run_postcheck(env, task)
+
+        except Exception as error:
+            print(f"Postcheck warning: {error}")
+
+        try:
             _cleanup_generated_tests(env, task.new_tests_dir)
 
         except Exception as error:
@@ -1157,6 +1183,145 @@ def solve(task, model, env) -> None:
 
         except Exception as error:
             print(f"Final test-count enforcement warning: {error}")
+
+
+def _prioritise_by_mutants(plan):
+    """Functions whose uncaught mutants sit on lines no existing test runs come first,
+    then functions with more uncaught mutants. Those are the least-tested code."""
+    def key(item):
+        survivors = item.get("mutation_survivors", []) or []
+        uncovered = sum(1 for m in survivors if m.get("status") == "uncovered")
+        return (-uncovered, -len(survivors))
+    return sorted(plan, key=key)  # stable: keeps the selector's order otherwise
+
+
+VERIFY_SYSTEM = """You review one failing pytest test written for a Python project.
+The project's code contains bugs, so a failing test may have found a real bug, or the test
+itself may be wrong. You decide which, using only the documentation and careful reasoning.
+Answer by calling the bash tool with exactly one command:
+echo 'VERDICT: KEEP'   or   echo 'VERDICT: DROP'"""
+
+VERIFY_TEMPLATE = """The test below FAILS on the project's current code.
+
+## Test file header (imports and helpers)
+```python
+{header}
+```
+
+## The failing test
+```python
+{source}
+```
+
+## Failure output
+```
+{message}
+```
+
+## Documentation of the project objects the test uses
+{docs}
+
+## Your task
+For every assertion in the test, work out the expected value again, step by step, from the
+documentation above and plain reasoning. Do NOT trust the current output: the code may be buggy.
+Check your arithmetic and counting carefully.
+
+- KEEP if every expected value in the test clearly follows from the documentation and your own
+  calculation agrees with it. Then the failure is a real bug.
+- DROP if any expected value is wrong, is a guess, depends on behaviour the documentation does not
+  describe, depends on timing, randomness or ordering that is not documented, or if the test misuses
+  the API.
+
+Reason briefly, then call the bash tool with echo 'VERDICT: KEEP' or echo 'VERDICT: DROP'."""
+
+
+def _verdict(text):
+    match = re.findall(r"VERDICT:\s*(KEEP|DROP)", text or "", flags=re.IGNORECASE)
+    return match[-1].upper() if match else None
+
+
+def _ask_verdict(model, prompt):
+    """One short, fresh conversation. Returns 'KEEP', 'DROP' or None."""
+    messages = [
+        {"role": "system", "content": VERIFY_SYSTEM},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        reply = model.query(messages, max_tokens=VERIFY_MAX_COMPLETION)
+    except LimitsExceeded:
+        raise
+    except Exception as error:  # e.g. FormatError when the model answers without the tool
+        texts = []
+        for message in getattr(error, "messages", []) or []:
+            response = (message.get("extra", {}) or {}).get("response", {}) or {}
+            for choice in response.get("choices", []):
+                texts.append(str(choice.get("message", {}).get("content", "")))
+        return _verdict("\n".join(texts))
+    commands = " ".join(str(a.get("command", "")) for a in reply.get("extra", {}).get("actions", []))
+    return _verdict(commands) or _verdict(str(reply.get("content", "")))
+
+
+def _verify_failing_tests(model, env, task):
+    """False-alarm check: ask the model, in a short fresh conversation per test, whether
+    each failing test's expected values follow from the documentation. Drop the ones
+    that do not. Returns True if any test was dropped."""
+    script = Path(__file__).resolve().parent / "postcheck.py"
+    quoted = shlex.quote(str(script))
+    result = env.execute({"command": f"python {quoted} --failing {shlex.quote(str(task.new_tests_dir))}"})
+    try:
+        failing = json.loads(result.get("output", "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        print("Failing-test check: could not list failing tests; skipping.")
+        return False
+    if not failing:
+        print("Failing-test check: no failing tests to review.")
+        return False
+
+    kept, dropped, unsure = 0, 0, 0
+    for test in failing[:VERIFY_MAX_TESTS]:
+        if getattr(model, "tokens_left", VERIFY_MIN_TOKENS) < VERIFY_MIN_TOKENS:
+            print("Failing-test check: token budget used up; keeping the rest.")
+            break
+        names = sorted(set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", test["source"] + test["header"])))
+        docs_result = env.execute({
+            "command": f"python {quoted} --docs {shlex.quote(task.package)} "
+                       + " ".join(shlex.quote(n) for n in names[:200])
+        })
+        try:
+            docs = json.loads(docs_result.get("output", "").strip().splitlines()[-1])
+            docs_text = "\n\n".join(f"### {k}\n{v}" for k, v in docs.items())[:6000]
+        except (ValueError, IndexError):
+            docs_text = "(documentation unavailable)"
+        prompt = VERIFY_TEMPLATE.format(header=test["header"], source=test["source"],
+                                        message=test["message"], docs=docs_text or "(none found)")
+        try:
+            verdict = _ask_verdict(model, prompt)
+        except LimitsExceeded:
+            print("Failing-test check: token budget used up; keeping the rest.")
+            break
+        if verdict == "DROP":
+            env.execute({"command": f"python {quoted} --remove {shlex.quote(test['file'])} "
+                                    f"{shlex.quote(test['name'])}"})
+            dropped += 1
+        elif verdict == "KEEP":
+            kept += 1
+        else:
+            unsure += 1  # no clear verdict: keep the test
+    print(f"Failing-test check: {len(failing)} failing, kept {kept}, dropped {dropped}, "
+          f"no verdict {unsure} (kept)")
+    return dropped > 0
+
+
+def _run_postcheck(env, task):
+    """Remove broken new tests (unloadable, crashing, slow or flaky): see postcheck.py."""
+    script = Path(__file__).resolve().parent / "postcheck.py"
+    result = env.execute({
+        "command": (
+            f"python {shlex.quote(str(script))} "
+            f"{shlex.quote(str(task.new_tests_dir))} {shlex.quote(task.package)}"
+        )
+    })
+    print(result.get("output", "").strip())
 
 
 def _count_collected_tests(env, output_dir):

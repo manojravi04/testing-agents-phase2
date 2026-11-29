@@ -24,6 +24,20 @@ instance_template: |
   - Only the first {{max_tests}} tests count.
   - Do not import os, sys, inspect, pathlib or similar modules in tests, and do not open files: the
     evaluator rejects any test file that could read the code.
+  - `{{new_tests_dir}}/` is not a package. Import the project directly (`import {{package}}` or
+    `from {{package}} import ...`). Never use relative imports such as `from .context import ...` or
+    `from . import ...`: they work in `tests/` but make your whole file fail to load.
+  - Expected values must come from docstrings, the README or `docs/`. Never copy them from the code,
+    its comments or its current output: the code is buggy.
+  - The analysis tools (mutants, spec_extract, boundary_analysis, metamorphic_testing) have already
+    been run for you and their results are in the strategy plan. Do not run them again.
+  - Your token budget is small. Do not `cat` whole source files or page through them. Find a function
+    with `grep -n "def name" file`, then print only that function with `sed -n 'START,ENDp' file`.
+  - Never use the real clock in tests (`time.sleep`, `time.time`, `datetime.now`): such tests are
+    removed automatically. If the code accepts a timer or clock argument, pass a fake one that you
+    advance by hand, for example a small class whose `__call__` returns a number you control.
+  - Write your first test file within your first 8 commands and run it straight away. Then add tests
+    a few at a time, running them after each change. Tests that are never written score nothing.
 
   ## Suggested approach
 
