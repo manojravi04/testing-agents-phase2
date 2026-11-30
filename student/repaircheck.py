@@ -30,6 +30,8 @@ from pathlib import Path
 
 STATE = Path(".repaircheck_state.json")
 PER_RUN_SECONDS = 45   # a busy machine must not turn a fix into 'no fix'
+SETUP_LIMIT = 100      # one-off runs at the start of a call; the agent's command limit is 120 s
+HARD_CAP = 105         # no call ever runs longer than this
 
 
 class Recorder:
@@ -185,10 +187,21 @@ def main():
             [(_info, killed)] = list(wait_all({pid: (None, time.time())}, max(1.0, min(limit, left()))))
             return not killed and out.exists()
 
+        # One-off steps get their own limit (still under the 120 s command limit), so a slow
+        # machine always makes progress even when a single run is longer than the call budget.
+        def run_setup(args, out, coverage=False):
+            if out.exists():
+                out.unlink()
+            pid = (fork_coverage(dirs[0], package.name, args, str(out)) if coverage
+                   else fork_pytest(dirs[0], args, str(out)))
+            limit = max(10.0, SETUP_LIMIT - (time.time() - started))
+            [(_info, killed)] = list(wait_all({pid: (None, time.time())}, limit))
+            return not killed and out.exists()
+
         # 1. Which new tests fail on the current (buggy) code?
         if "failing" not in state:
             out = tmp / "base.json"
-            if not run_one(dirs[0], [Path(tests_dir).name], out, left()):
+            if not run_setup([Path(tests_dir).name], out):
                 raise TimeoutError
             base = json.loads(out.read_text())
             state = {"failing": sorted(n for n, o in base.items() if o == "failed"),
@@ -198,9 +211,12 @@ def main():
         # 1b. Which package lines do the failing tests run? A fix can only be on one of them.
         if failing and "executed" not in state and getattr(sys, "monitoring", None):
             out = tmp / "covered.json"
-            if not run_one(dirs[0], failing, out, left(), coverage=True):
+            if run_setup(failing, out, coverage=True):
+                state["executed"] = json.loads(out.read_text())
+            else:
+                state["executed"] = []  # too slow to record: try every candidate instead
+            if left() < 5:
                 raise TimeoutError
-            state["executed"] = json.loads(out.read_text())
         executed = set(state.get("executed") or [])
 
         # 2. Candidate fixes: mutants the existing tests do not catch, then unjudged ones
@@ -218,8 +234,8 @@ def main():
                 state["repairable"].setdefault(n, []).append(change)
 
         # 2a. Unjudged fixes found earlier: confirm the existing tests still pass with them.
-        for mid, fixed in list(state["verify"].items()):
-            if left() < 5:
+        for number, (mid, fixed) in enumerate(list(state["verify"].items())):
+            if number and left() < 5:
                 break
             m = by_id.get(mid)
             if m is None:
@@ -229,9 +245,18 @@ def main():
             text = path.read_text()
             path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
             out = tmp / "verify.json"
-            ok = run_one(dirs[0], ["tests"], out, 180)
+            if out.exists():
+                out.unlink()
+            pid = fork_pytest(dirs[0], ["tests"], str(out))
+            [(_info, killed)] = list(wait_all({pid: (None, time.time())},
+                                              max(10.0, started + HARD_CAP - time.time())))
+            ok = not killed and out.exists()
             path.write_text(text)
             if not ok:
+                cuts = state.setdefault("verify_cuts", {})
+                cuts[mid] = cuts.get(mid, 0) + 1
+                if cuts[mid] >= 2:
+                    del state["verify"][mid]  # existing tests too slow to confirm: give up on it
                 break  # cut off by the deadline: try again next call
             existing = json.loads(out.read_text())
             if existing and not any(o == "failed" for o in existing.values()):
@@ -241,7 +266,9 @@ def main():
         # 2b. Try each candidate on the failing tests.
         tried = set(state["tried"])
         queue = [m for m in candidates if m["id"] not in tried]
-        while failing and queue and left() > 5:
+        first_batch = True  # every call makes progress, however slow the machine
+        while failing and queue and (first_batch or left() > 5):
+            first_batch = False
             running, free = {}, list(range(workers))
             while queue and free:
                 m = queue.pop(0)
@@ -254,11 +281,14 @@ def main():
                     out.unlink()
                 pid = fork_pytest(dirs[w], failing, str(out))
                 running[pid] = ((m, w, path, text, out, time.time()), time.time())
+            # The budget only decides when to START a batch; a started batch may finish (up to
+            # its own limit, and never past the hard cap) so slow machines still make progress.
+            hard_left = started + HARD_CAP - time.time()
             for (m, w, path, text, out, t0), killed in wait_all(
-                    running, max(1.0, min(PER_RUN_SECONDS, left()))):
+                    running, max(1.0, min(PER_RUN_SECONDS, hard_left))):
                 path.write_text(text)
                 if killed and time.time() - t0 < PER_RUN_SECONDS - 1:
-                    continue  # cut off by the deadline, not by its own limit: retry next call
+                    continue  # cut off by the hard cap, not by its own limit: retry next call
                 fixed = []
                 if out.exists():
                     outcome = json.loads(out.read_text())
