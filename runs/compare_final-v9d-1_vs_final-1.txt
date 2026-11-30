@@ -1,0 +1,14 @@
+cachetools: final-v9d-1 10, final-1 6, both 3
+  only final-v9d-1: __init__-594-69b2d30b
+  only final-v9d-1: func-106-548ffabe
+  only final-v9d-1: func-119-5ef15507
+  only final-v9d-1: func-47-44b07a8a
+  only final-v9d-1: func-61-577d5c5d
+  only final-v9d-1: func-75-4bdd90c1
+  only final-v9d-1: func-92-d8aaf991
+  only final-1: __init__-416-26ae3e21
+  only final-1: __init__-546-1f452b90
+  only final-1: __init__-664-bb4d8d66
+sortedcontainers: final-v9d-1 19, final-1 18, both 18
+  only final-v9d-1: sortedlist-2226-a8ee6781
+Total: 8 bugs only final-v9d-1 found, 3 only final-1 found.
