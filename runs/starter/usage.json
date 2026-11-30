@@ -1,0 +1,37 @@
+{
+  "run": "starter",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/baseline_starter/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 123,
+      "model_calls": 29,
+      "prompt_tokens": 412683,
+      "completion_tokens": 3247,
+      "total_tokens": 415930,
+      "token_limit": 400000,
+      "cost_usd": 0.041755,
+      "test_files": []
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 163,
+      "model_calls": 33,
+      "prompt_tokens": 398557,
+      "completion_tokens": 5498,
+      "total_tokens": 404055,
+      "token_limit": 400000,
+      "cost_usd": 0.04068,
+      "test_files": [
+        "test_sorteddict_peekitem.py",
+        "test_sorteddict_popitem.py",
+        "test_sortedlist_bisect.py",
+        "test_sortedlist_edge_cases.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.082435,
+  "total_tokens": 819985
+}

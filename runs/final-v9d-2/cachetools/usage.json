@@ -1,0 +1,18 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 2427,
+  "model_calls": 38,
+  "prompt_tokens": 328863,
+  "completion_tokens": 66561,
+  "total_tokens": 395424,
+  "token_limit": 400000,
+  "cost_usd": 0.04287,
+  "test_files": [
+    "test_cached.py",
+    "test_cached__n1.py",
+    "test_fifo_cache.py",
+    "test_forms_cachetools_func.py",
+    "test_tlrucache___getitem.py"
+  ]
+}
