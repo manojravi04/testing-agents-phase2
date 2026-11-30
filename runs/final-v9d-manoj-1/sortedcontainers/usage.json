@@ -1,0 +1,18 @@
+{
+  "project": "sortedcontainers",
+  "exit_status": "Submitted",
+  "seconds": 3439,
+  "model_calls": 39,
+  "prompt_tokens": 336350,
+  "completion_tokens": 57645,
+  "total_tokens": 393995,
+  "token_limit": 400000,
+  "cost_usd": 0.042282,
+  "test_files": [
+    "test_auto_sortedkeylist.py",
+    "test_auto_sortedlist.py",
+    "test_auto_sortedset.py",
+    "test_defaults.py",
+    "test_sortedlist__check__n1.py"
+  ]
+}

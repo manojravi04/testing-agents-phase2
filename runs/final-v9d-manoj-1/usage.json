@@ -1,0 +1,45 @@
+{
+  "run": "final-v9d-manoj-1",
+  "student": "/home/agent/harness/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 3936,
+      "model_calls": 32,
+      "prompt_tokens": 293095,
+      "completion_tokens": 74355,
+      "total_tokens": 367450,
+      "token_limit": 400000,
+      "cost_usd": 0.040463,
+      "test_files": [
+        "test_cached.py",
+        "test_cached__n1.py",
+        "test_forms_cachetools_func.py",
+        "test_model_cache__n1.py",
+        "test_tlrucache___contains.py",
+        "test_tlrucache_expire__n1.py"
+      ]
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 3439,
+      "model_calls": 39,
+      "prompt_tokens": 336350,
+      "completion_tokens": 57645,
+      "total_tokens": 393995,
+      "token_limit": 400000,
+      "cost_usd": 0.042282,
+      "test_files": [
+        "test_auto_sortedkeylist.py",
+        "test_auto_sortedlist.py",
+        "test_auto_sortedset.py",
+        "test_defaults.py",
+        "test_sortedlist__check__n1.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.082745,
+  "total_tokens": 761445
+}
