@@ -42,7 +42,7 @@ FOCUS_VERIFY_PER_FILE = 0   # model review of failing tests; the repair check re
 # Repair check (repaircheck.py): a failing new test is kept only if one small change on a
 # line the existing tests do not check makes it pass. Others are dropped as false alarms.
 USE_REPAIR_CHECK = True
-REPAIR_MAX_CALLS = 15
+REPAIR_MAX_CALLS = 40   # each call stops at its own 60 s deadline (well under the 120 s limit)
 # Ablation for the report: False = same loop, but functions are taken in source order
 # and the prompt gets no mutation-analysis lines (shows what the mutation guidance adds).
 FOCUS_USE_MUTANTS = True
@@ -1405,9 +1405,9 @@ specification, never the code's current behaviour.
   list or counter), documented statistics or info objects, sizes, and which entries remain.
 - Make sure every unchecked line listed above actually runs in at least one test: look at the
   conditions in the code that lead to it (an argument value, a call form, a state) and set them up.
-- Do not call private names (starting with `_`) or check private attributes. If the function under
-  test is private, test it through the public methods that use it (for example `add`, `update` or
-  item access), with enough data to reach the unchecked lines.
+- Do not call private names (starting with `_`) or check private attributes{helpers}. If the
+  function under test is private, test it through the public methods that use it (for example `add`,
+  `update` or item access), with enough data to reach the unchecked lines.
 
 Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
 
@@ -1607,6 +1607,11 @@ def _focused_loop(model, env, task):
     log = []
     first_tries = []
     targets = _focus_targets(env, task) if FOCUS_USE_MUTANTS else _plain_targets(env, task)
+    # Private helpers the project's own tests rely on (e.g. a consistency self-check) are
+    # fair to use: they make internal state observable.
+    helpers = _json_from(env, f"python {focus} helpers {shlex.quote(task.package)}") or []
+    helpers_note = (", except these helpers that the existing tests also use: "
+                    + ", ".join(f"`{h}()`" for h in helpers)) if helpers else ""
     print(f"Focused loop: {len(targets)} functions with uncaught mutants")
     for number, target in enumerate(targets, 1):
         if getattr(model, "tokens_left", FOCUS_MIN_TOKENS) < FOCUS_MIN_TOKENS:
@@ -1639,7 +1644,8 @@ def _focused_loop(model, env, task):
             project=task.project, summary=task.summary, qualname=target["qualname"],
             file=target["file"], class_info=ctx.get("class_info", ""), source=ctx["source"],
             mutants=mutants, boundaries=boundaries, docs=ctx.get("docs") or "(no passages found)",
-            example=ctx.get("example") or "(none)", package=task.package, path=path)
+            example=ctx.get("example") or "(none)", package=task.package, path=path,
+            helpers=helpers_note)
         try:
             code = _write_check_repair(model, env, task, prompt, path, entry, check)
             if code:
@@ -1700,20 +1706,24 @@ def _repair_check(env, task):
     here = Path(__file__).resolve().parent
     script = shlex.quote(str(here / "repaircheck.py"))
     tests = shlex.quote(str(task.new_tests_dir))
-    data = None
+    data, last = None, None
     for _ in range(REPAIR_MAX_CALLS):
-        data = _json_from(env, f"python {script} {tests} --time 90")
-        if not data or data.get("done"):
-            break
-    if not data or data.get("error"):
-        print(f"Repair check: skipped ({(data or {}).get('error', 'no result')})")
+        data = _json_from(env, f"python {script} {tests} --time 60")
+        if data:
+            last = data
+            if data.get("done"):
+                break
+        # No output means the call was cut off: progress is saved, so just call again.
+    data = last
+    if data and data.get("error"):
+        print(f"Repair check: skipped ({data['error']})")
         return False
-    if not data.get("done") and not data.get("known_done"):
-        print("Repair check: not finished in time; keeping all failing tests.")
-        REPAIR_LOG.update({"finished": False, "tried": data.get("tried"),
-                           "candidates": data.get("candidates")})
-        _save_repair_log(task)
-        return False
+    if not data or (not data.get("done") and not data.get("known_done")):
+        # Safety net: unchecked failing tests are mostly false alarms, so drop them all.
+        failing = (data or {}).get("failing") or _failing_now(env, task)
+        print(f"Repair check: could not finish; dropping all {len(failing)} failing tests to be safe.")
+        data = {"failing": failing, "repairable": {}, "done": False}
+        REPAIR_LOG.update({"finished": False, "fallback": "dropped all failing tests"})
     if not data.get("done"):
         print("Repair check: unjudged mutants left, but every known one was tried; deciding now.")
     failing = data.get("failing", [])
@@ -1736,6 +1746,14 @@ def _repair_check(env, task):
           f"code change (kept), {dropped} not explained (dropped)")
     _save_repair_log(task)
     return dropped > 0
+
+
+def _failing_now(env, task):
+    """Node ids of new tests that fail on the current code (for the safety net)."""
+    check = Path(__file__).resolve().parent / "postcheck.py"
+    found = _json_from(env, f"python {shlex.quote(str(check))} --failing "
+                            f"{shlex.quote(str(task.new_tests_dir))}") or []
+    return [t["nodeid"] for t in found]
 
 
 def _save_repair_log(task):

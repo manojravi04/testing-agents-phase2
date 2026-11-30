@@ -2,7 +2,7 @@
 
 Run from the project workspace after mutation analysis (agent.py calls it):
 
-    python repaircheck.py <tests_dir> [--time SECONDS] [--plus-one]
+    python repaircheck.py <tests_dir> [--time SECONDS]
 
 Idea (mutation-based oracle check). The agent sees buggy code, so a new test that
 fails is either a bug-finder or a wrong test. The bugs we look for are small code
@@ -29,7 +29,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 STATE = Path(".repaircheck_state.json")
-PER_RUN_SECONDS = 45   # generous: a busy machine must not turn a fix into 'no fix'
+PER_RUN_SECONDS = 45   # a busy machine must not turn a fix into 'no fix'
 
 
 class Recorder:
@@ -61,19 +61,53 @@ def fork_pytest(workdir, args, out_path):
         os._exit(99)
 
 
+def fork_coverage(workdir, package_name, args, out_path):
+    """Run pytest in a child and record which package lines it executes (Python 3.12+)."""
+    pid = os.fork()
+    if pid:
+        return pid
+    try:
+        os.chdir(workdir)
+        sys.path.insert(0, workdir)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        root = os.path.realpath(os.path.join(workdir, package_name)) + os.sep
+        executed = set()
+        monitoring = sys.monitoring
+        tool = monitoring.COVERAGE_ID
+
+        def on_line(code, line):
+            path = os.path.realpath(code.co_filename)
+            if path.startswith(root):
+                executed.add(f"{os.path.relpath(path, workdir)}:{line}")
+            return monitoring.DISABLE
+
+        monitoring.use_tool_id(tool, "repaircheck")
+        monitoring.register_callback(tool, monitoring.events.LINE, on_line)
+        monitoring.set_events(tool, monitoring.events.LINE)
+        import pytest
+        pytest.main(["-q", "-p", "no:cacheprovider", "-o", "addopts=", *args])
+        Path(out_path).write_text(json.dumps(sorted(executed)))
+        os._exit(0)
+    except BaseException:
+        os._exit(99)
+
+
 def wait_all(running, timeout):
-    """Wait for {pid: info}; kill children that run too long. Yields (info, finished)."""
+    """Wait for {pid: info}; kill children that run too long. Yields (info, killed)."""
     while running:
         for pid in list(running):
             info, started = running[pid]
             done, _ = os.waitpid(pid, os.WNOHANG)
+            killed = False
             if not done and time.time() - started > timeout:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
-                done = True
+                done = killed = True
             if done:
                 del running[pid]
-                yield info
+                yield info, killed
         time.sleep(0.005)
 
 
@@ -102,10 +136,14 @@ def load_mutants_tool():
 
 def main():
     tests_dir = sys.argv[1]
-    budget = float(sys.argv[sys.argv.index("--time") + 1]) if "--time" in sys.argv else 90
+    budget = float(sys.argv[sys.argv.index("--time") + 1]) if "--time" in sys.argv else 60
     started = time.time()
+    deadline = started + budget
     sys.dont_write_bytecode = True
     import pytest  # noqa: F401  (loaded once, reused by every forked run)
+
+    def left():
+        return deadline - time.time()
 
     tool = load_mutants_tool()
     package = tool.find_package()
@@ -123,6 +161,7 @@ def main():
         except ValueError:
             state = {}
 
+    candidates = []
     tmp = Path(tempfile.mkdtemp(prefix="repaircheck-"))
     try:
         workers = max(1, min(4, os.cpu_count() or 1))
@@ -136,152 +175,103 @@ def main():
             shutil.copytree("tests", d / "tests", ignore=ignore)
             dirs.append(str(d))
 
+        # Every wait below is cut off at this call's deadline; work that is cut off is
+        # NOT recorded, so the next call simply redoes it. A call never overruns.
+        def run_one(workdir, args, out, limit, coverage=False):
+            if out.exists():
+                out.unlink()
+            pid = (fork_coverage(workdir, package.name, args, str(out)) if coverage
+                   else fork_pytest(workdir, args, str(out)))
+            [(_info, killed)] = list(wait_all({pid: (None, time.time())}, max(1.0, min(limit, left()))))
+            return not killed and out.exists()
+
         # 1. Which new tests fail on the current (buggy) code?
         if "failing" not in state:
             out = tmp / "base.json"
-            pid = fork_pytest(dirs[0], [Path(tests_dir).name], str(out))
-            list(wait_all({pid: (None, time.time())}, 120))
-            base = json.loads(out.read_text()) if out.exists() else {}
+            if not run_one(dirs[0], [Path(tests_dir).name], out, left()):
+                raise TimeoutError
+            base = json.loads(out.read_text())
             state = {"failing": sorted(n for n, o in base.items() if o == "failed"),
-                     "tried": [], "repairable": {}, "checked": {}}
+                     "tried": [], "repairable": {}, "verify": {}}
         failing = state["failing"]
 
-        # 2. Candidate repairs: mutants the existing tests do not catch, then unjudged ones.
-        mutants = tool.generate(package)
-        candidates = [m for m in mutants if results.get(m["id"]) in ("survived", "uncovered")]
-        # Not yet judged, or only timed out so far: still possible fixes (checked against the
-        # existing tests before they count).
-        candidates += [m for m in mutants if results.get(m["id"]) in (None, "timeout")]
-        tried = set(state["tried"])
-        queue = [m for m in candidates if m["id"] not in tried]
+        # 1b. Which package lines do the failing tests run? A fix can only be on one of them.
+        if failing and "executed" not in state and getattr(sys, "monitoring", None):
+            out = tmp / "covered.json"
+            if not run_one(dirs[0], failing, out, left(), coverage=True):
+                raise TimeoutError
+            state["executed"] = json.loads(out.read_text())
+        executed = set(state.get("executed") or [])
 
-        def apply(workdir, m):
-            path = Path(workdir) / m["file"]
+        # 2. Candidate fixes: mutants the existing tests do not catch, then unjudged ones
+        #    (including repair-only operators), only on lines the failing tests execute.
+        mutants = tool.generate(package)
+        by_id = {m["id"]: m for m in mutants}
+        candidates = [m for m in mutants if results.get(m["id"]) in ("survived", "uncovered")]
+        candidates += [m for m in mutants if results.get(m["id"]) in (None, "timeout")]
+        if executed:
+            candidates = [m for m in candidates if f'{m["file"]}:{m["line"]}' in executed]
+
+        def record(m, fixed):
+            change = f'{m["file"]}:{m["line"]} {m["original"]} -> {m["replacement"] or "(removed)"}'
+            for n in fixed:
+                state["repairable"].setdefault(n, []).append(change)
+
+        # 2a. Unjudged fixes found earlier: confirm the existing tests still pass with them.
+        for mid, fixed in list(state["verify"].items()):
+            if left() < 5:
+                break
+            m = by_id.get(mid)
+            if m is None:
+                del state["verify"][mid]
+                continue
+            path = Path(dirs[0]) / m["file"]
             text = path.read_text()
             path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
-            return path, text
+            out = tmp / "verify.json"
+            ok = run_one(dirs[0], ["tests"], out, 180)
+            path.write_text(text)
+            if not ok:
+                break  # cut off by the deadline: try again next call
+            existing = json.loads(out.read_text())
+            if existing and not any(o == "failed" for o in existing.values()):
+                record(m, fixed)
+            del state["verify"][mid]
 
-        while failing and queue and time.time() - started < budget:
+        # 2b. Try each candidate on the failing tests.
+        tried = set(state["tried"])
+        queue = [m for m in candidates if m["id"] not in tried]
+        while failing and queue and left() > 5:
             running, free = {}, list(range(workers))
-            batch = []
             while queue and free:
                 m = queue.pop(0)
                 w = free.pop()
-                path, text = apply(dirs[w], m)
+                path = Path(dirs[w]) / m["file"]
+                text = path.read_text()
+                path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
                 out = tmp / f"r{w}.json"
                 if out.exists():
                     out.unlink()
                 pid = fork_pytest(dirs[w], failing, str(out))
-                running[pid] = ((m, w, path, text, out), time.time())
-                batch.append(m)
-            for (m, w, path, text, out) in wait_all(running, PER_RUN_SECONDS):
+                running[pid] = ((m, w, path, text, out, time.time()), time.time())
+            for (m, w, path, text, out, t0), killed in wait_all(
+                    running, max(1.0, min(PER_RUN_SECONDS, left()))):
+                path.write_text(text)
+                if killed and time.time() - t0 < PER_RUN_SECONDS - 1:
+                    continue  # cut off by the deadline, not by its own limit: retry next call
                 fixed = []
                 if out.exists():
                     outcome = json.loads(out.read_text())
                     fixed = [n for n in failing if outcome.get(n) == "passed"]
-                if fixed and results.get(m["id"]) not in ("survived", "uncovered"):
-                    # Unjudged mutant: it only counts if the existing tests still pass.
-                    check = tmp / f"c{w}.json"
-                    pid = fork_pytest(dirs[w], ["tests"], str(check))
-                    list(wait_all({pid: (None, time.time())}, 180))
-                    existing = json.loads(check.read_text()) if check.exists() else {}
-                    if not existing or any(o == "failed" for o in existing.values()):
-                        fixed = []
-                path.write_text(text)
                 state["tried"].append(m["id"])
-                change = f'{m["file"]}:{m["line"]} {m["original"]} -> {m["replacement"] or "(removed)"}'
-                for n in fixed:
-                    state["repairable"].setdefault(n, []).append(change)
-                if fixed:
-                    state.setdefault("fixers", {})[m["id"]] = len(fixed)
-        # 3. Several bugs at once: apply every confirmed single fix together, then see
-        #    which still-unexplained failing tests pass. A test that touches two bugs can
-        #    only pass once both are fixed.
-        all_tried = all(m["id"] in set(state["tried"]) for m in candidates)
-        if failing and all_tried and "combined" not in state and state.get("fixers"):
-            by_id = {m["id"]: m for m in mutants}
-            chosen, used = [], set()
-            for mid, _count in sorted(state["fixers"].items(), key=lambda kv: -kv[1]):
-                m = by_id.get(mid)
-                if m is None or (m["file"], m["start"]) in used:
+                if not fixed:
                     continue
-                used.add((m["file"], m["start"]))
-                chosen.append(m)
-            originals = {}
-            for m in sorted(chosen, key=lambda m: -m["start"]):
-                path = Path(dirs[0]) / m["file"]
-                originals.setdefault(path, path.read_text())
-                text = path.read_text()
-                path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
-            check = tmp / "combined_existing.json"
-            pid = fork_pytest(dirs[0], ["tests"], str(check))
-            list(wait_all({pid: (None, time.time())}, 120))
-            existing = json.loads(check.read_text()) if check.exists() else {}
-            recovered = []
-            if existing and not any(o == "failed" for o in existing.values()):
-                rest = [n for n in failing if n not in state["repairable"]]
-                out = tmp / "combined.json"
-                pid = fork_pytest(dirs[0], rest, str(out))
-                list(wait_all({pid: (None, time.time())}, 120))
-                outcome = json.loads(out.read_text()) if out.exists() else {}
-                recovered = [n for n in rest if outcome.get(n) == "passed"]
-                for n in recovered:
-                    state["repairable"].setdefault(n, []).append(
-                        f"several fixes together ({len(chosen)} small changes)")
-            for path, text in originals.items():
-                path.write_text(text)
-            state["combined"] = {"fixes": len(chosen), "recovered": len(recovered),
-                                 "existing_tests_pass": bool(existing) and not any(
-                                     o == "failed" for o in existing.values()),
-                                 "chosen": [m["id"] for m in chosen]}
-
-        # 4. Broad tests (e.g. property-based) run into several bugs: known fixes plus ONE
-        #    more small change. A test that then passes has found that one extra bug.
-        combo = state.get("combined") or {}
-        if "--plus-one" in sys.argv and failing and "combined" in state \
-                and combo.get("existing_tests_pass") and not state.get("plus_done"):
-            by_id = {m["id"]: m for m in mutants}
-            chosen = [by_id[i] for i in combo.get("chosen", []) if i in by_id]
-            taken = {(m["file"], m["start"]) for m in chosen}
-            plus_tried = set(state.setdefault("plus_tried", []))
-            queue2 = [m for m in candidates if m["id"] not in plus_tried
-                      and (m["file"], m["start"]) not in taken]
-            while queue2 and time.time() - started < budget:
-                rest = [n for n in failing if n not in state["repairable"]]
-                if not rest:
-                    break
-                running, free = {}, list(range(workers))
-                while queue2 and free:
-                    m = queue2.pop(0)
-                    w = free.pop()
-                    originals = {}
-                    apply_edits(dirs[w], chosen + [m], originals)
-                    out = tmp / f"p{w}.json"
-                    if out.exists():
-                        out.unlink()
-                    pid = fork_pytest(dirs[w], rest, str(out))
-                    running[pid] = ((m, w, originals, out, rest), time.time())
-                for (m, w, originals, out, rest_run) in wait_all(running, PER_RUN_SECONDS):
-                    fixed = []
-                    if out.exists():
-                        outcome = json.loads(out.read_text())
-                        fixed = [n for n in rest_run if outcome.get(n) == "passed"]
-                    if fixed:
-                        # The combination must keep the existing tests passing.
-                        check = tmp / f"pc{w}.json"
-                        pid = fork_pytest(dirs[w], ["tests"], str(check))
-                        list(wait_all({pid: (None, time.time())}, 60))
-                        existing = json.loads(check.read_text()) if check.exists() else {}
-                        if not existing or any(o == "failed" for o in existing.values()):
-                            fixed = []
-                    restore(originals)
-                    state["plus_tried"].append(m["id"])
-                    change = (f'known fixes + {m["file"]}:{m["line"]} {m["original"]} -> '
-                              f'{m["replacement"] or "(removed)"}')
-                    for n in fixed:
-                        state["repairable"].setdefault(n, []).append(change)
-            if not queue2:
-                state["plus_done"] = True
+                if results.get(m["id"]) in ("survived", "uncovered"):
+                    record(m, fixed)
+                else:
+                    state["verify"][m["id"]] = fixed  # check the existing tests first
+    except TimeoutError:
+        pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try:
@@ -290,22 +280,14 @@ def main():
             pass
 
     tried_ids = set(state.get("tried", []))
-    combo = state.get("combined") or {}
-    plus_needed = "--plus-one" in sys.argv and bool(combo.get("existing_tests_pass")) and any(
-        n not in state.get("repairable", {}) for n in state.get("failing", []))
-    done = not state.get("failing") \
-        or (len(tried_ids) >= len(candidates) and not state.get("fixers")) \
-        or (len(tried_ids) >= len(candidates) and "combined" in state
-            and (not plus_needed or state.get("plus_done")))
-    # All mutants on lines the existing tests do not check have been tried (the rest are
-    # mutants the analysis has not judged yet): enough to decide when time runs short.
-    known_done = all(m["id"] in tried_ids for m in candidates
-                     if results.get(m["id"]) in ("survived", "uncovered"))
+    done = "failing" in state and (not state["failing"] or (
+        all(m["id"] in tried_ids for m in candidates) and not state.get("verify")))
+    # Every mutant on a line the existing tests do not check has been tried (the rest are
+    # unjudged ones): enough to decide when time runs short.
+    known_done = "failing" in state and not state.get("verify") and all(
+        m["id"] in tried_ids for m in candidates if results.get(m["id"]) in ("survived", "uncovered"))
     print(json.dumps({"done": done, "known_done": known_done or done,
                       "tried": len(tried_ids), "candidates": len(candidates),
-                      "combined": {k: v for k, v in (state.get("combined") or {}).items()
-                                   if k != "chosen"},
-                      "plus_tried": len(state.get("plus_tried", [])),
                       "failing": state.get("failing", []),
                       "repairable": state.get("repairable", {})}))
 

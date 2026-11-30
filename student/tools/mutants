@@ -5,7 +5,8 @@ Usage: mutants [--target TEXT] [--time SECONDS] [--top N] [--json]
 
 Makes small changes (mutants) to the package's code, one at a time: comparison
 swaps (< <=, == !=), arithmetic swaps (+ -), and/or, removed or added `not`,
-constants +-1, True/False, min/max. Runs the existing tests in tests/ against each mutant.
+constants +-1, True/False, min/max, off-by-one in indexes and slices, removed +-1,
+== None -> is None, break <-> continue, swapped call arguments. Runs the existing tests in tests/ against each mutant.
 A mutant that no test fails on "survives": that line is not checked by the
 existing tests, so a bug there would go unnoticed. Write new tests there first.
 "not run by tests" means no existing test even executes that line.
@@ -160,7 +161,77 @@ def generate(package: Path) -> list[dict]:
                 mutants.append({"id": key, "file": str(path), "line": line, "function": function,
                                 "start": s, "end": e, "original": original, "replacement": replacement,
                                 "code": lines[line - 1].strip()[:90]})
+        mutants.extend(_structural(path, text, tree, spans, lines, offsets, mutants))
     return mutants
+
+
+def _structural(path, text, tree, spans, lines, offsets, existing):
+    """Operators that need the syntax tree: off-by-one in indexes and slices, removing
+    `+ 1`/`- 1`, `== None` -> `is None`, break <-> continue, swapping two call arguments.
+    Each is the opposite of a common small bug, so the repair check can undo those too."""
+    seen = {(m["start"], m["end"], m["replacement"]) for m in existing}
+    found = []
+
+    def at(node, end=False):
+        line = node.end_lineno if end else node.lineno
+        col = node.end_col_offset if end else node.col_offset
+        return offsets[line - 1] + col
+
+    def add(node, start, end, replacement):
+        function = function_at(spans, node.lineno)
+        if not function or (start, end, replacement) in seen or node.lineno != node.end_lineno:
+            return
+        new = text[:start] + replacement + text[end:]
+        try:
+            compile(new, str(path), "exec")
+        except SyntaxError:
+            return
+        seen.add((start, end, replacement))
+        key = hashlib.sha1(f"{path}:{start}:{end}:{replacement}:{text}".encode()).hexdigest()[:12]
+        found.append({"id": key, "kind": "structural",
+                      "file": str(path), "line": node.lineno, "function": function,
+                      "start": start, "end": end, "original": text[start:end],
+                      "replacement": replacement, "code": lines[node.lineno - 1].strip()[:90]})
+
+    for node in ast.walk(tree):
+        if not hasattr(node, "lineno"):
+            continue
+        if isinstance(node, ast.Subscript):
+            index = node.slice
+            bounds = [b for b in (index.lower, index.upper) if b is not None] \
+                if isinstance(index, ast.Slice) else [index]
+            for b in bounds:
+                if isinstance(b, ast.Constant) and not isinstance(b.value, int):
+                    continue  # dict key such as d["name"]
+                if hasattr(b, "end_lineno") and b.lineno == b.end_lineno:
+                    end = at(b, end=True)
+                    add(b, end, end, " + 1")
+                    add(b, end, end, " - 1")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)) \
+                and isinstance(node.right, ast.Constant) and node.right.value == 1:
+            add(node, at(node.left, end=True), at(node, end=True), "")
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 \
+                and isinstance(node.ops[0], (ast.Eq, ast.NotEq)) \
+                and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None:
+            segment = text[at(node.left, end=True):at(node.comparators[0])]
+            op = "==" if isinstance(node.ops[0], ast.Eq) else "!="
+            k = segment.find(op)
+            if k >= 0:
+                start = at(node.left, end=True) + k
+                add(node, start, start + 2, "is" if op == "==" else "is not")
+        elif isinstance(node, ast.Break):
+            add(node, at(node), at(node, end=True), "continue")
+        elif isinstance(node, ast.Continue):
+            add(node, at(node), at(node, end=True), "break")
+        elif isinstance(node, ast.Call) and len(node.args) == 2 and not node.keywords:
+            a, b = node.args
+            simple = (ast.Name, ast.Attribute, ast.Constant, ast.Subscript)
+            if isinstance(a, simple) and isinstance(b, simple):
+                ta = text[at(a):at(a, end=True)]
+                tb = text[at(b):at(b, end=True)]
+                if ta != tb:
+                    add(node, at(a), at(b, end=True), f"{tb}, {ta}")
+    return found
 
 
 # --------------------------------------------------------------------- running
@@ -256,8 +327,10 @@ def main() -> int:
     package = find_package()
     all_mutants = generate(package)
     target = args.target.lower()
-    mutants = [m for m in all_mutants
-               if not target or target in m["file"].lower() or target in m["function"].lower()]
+    # Structural operators are only used as possible fixes by repaircheck.py (which checks
+    # them itself); judging them here would cost a lot of time for little targeting value.
+    mutants = [m for m in all_mutants if m.get("kind") != "structural"
+               and (not target or target in m["file"].lower() or target in m["function"].lower())]
 
     cache = {}
     if CACHE.exists():

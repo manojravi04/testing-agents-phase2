@@ -208,6 +208,32 @@ def conditions(file, qualname, lines):
     return result
 
 
+def private_helpers(package, tests_dir="tests"):
+    """Private methods the project's own tests call (e.g. a self-check), with call counts."""
+    import collections
+    defined = set()
+    for path in Path(package).rglob("*.py"):
+        try:
+            tree = ast.parse(path.read_text())
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    and node.name.startswith("_") and not node.name.startswith("__"):
+                defined.add(node.name)
+    used = collections.Counter()
+    for path in Path(tests_dir).rglob("*.py"):
+        try:
+            tree = ast.parse(path.read_text())
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in defined:
+                used[node.func.attr] += 1
+    return [name for name, count in used.most_common(6) if count >= 3]
+
+
 def list_functions(package):
     """Public functions and methods (plus common dunders) in source order."""
     keep_dunders = {"__init__", "__getitem__", "__setitem__", "__delitem__", "__contains__",
@@ -230,7 +256,9 @@ def list_functions(package):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "coverage":
+    if len(sys.argv) == 3 and sys.argv[1] == "helpers":
+        print(json.dumps(private_helpers(sys.argv[2])))
+    elif len(sys.argv) == 4 and sys.argv[1] == "coverage":
         print(json.dumps(coverage(sys.argv[2], sys.argv[3])))
     elif len(sys.argv) == 5 and sys.argv[1] == "conditions":
         print(json.dumps(conditions(sys.argv[2], sys.argv[3],
