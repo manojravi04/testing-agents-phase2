@@ -95,6 +95,11 @@ class Recorder:
         name = call.excinfo.typename
         if call.when != "call":
             name = name if name in TEST_BUG_ERRORS else "SetupError"
+        elif name in LIBRARY_CRASH_ERRORS and _crashed_in_project(call.excinfo):
+            # The project's own code crashed (e.g. compared None, called a missing method):
+            # that can be the bug itself, so it is not a broken test. The repair check
+            # decides whether one small code change explains it.
+            name = "ProjectCrash:" + name
         previous = self.results.get(item.nodeid, ("passed", ""))[0]
         if previous != "failed":
             self.results[item.nodeid] = ("failed", name)
@@ -102,6 +107,33 @@ class Recorder:
                 self.messages[item.nodeid] = _short_failure(str(call.excinfo.getrepr(style="short")))
             except Exception:
                 self.messages[item.nodeid] = name
+
+
+LIBRARY_CRASH_ERRORS = {"TypeError", "AttributeError", "UnboundLocalError", "RecursionError"}
+
+
+def _crashed_in_project(excinfo):
+    """True when the exception was raised implicitly inside the project's source code
+    (not in a test file, not in an installed library, and not by an explicit `raise`,
+    which is the project rejecting the input on purpose)."""
+    try:
+        entry = excinfo.traceback[-1]
+        path = Path(str(entry.path)).resolve()
+        statement = str(entry.statement).strip()
+    except Exception:
+        return False
+    try:
+        rel = path.relative_to(Path.cwd().resolve())
+    except ValueError:
+        return False
+    parts = rel.parts
+    if any(p in ("tests", "tests_new", "test", "testing") for p in parts[:-1]):
+        return False
+    if parts[-1].startswith("test_") or parts[-1].endswith("_test.py") or parts[-1] == "conftest.py":
+        return False
+    if any(p in ("site-packages", "dist-packages", ".venv", "venv") for p in parts):
+        return False
+    return not statement.startswith("raise")
 
 
 FRAME = re.compile(r"^\S.*:\d+: in ")
