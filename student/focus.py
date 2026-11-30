@@ -3,6 +3,8 @@
 Run from the project workspace (agent.py calls it; it is not a tool for the model):
 
     python focus.py context <package> <file> <qualname>
+    python focus.py coverage <package> <test_file>           lines of the package it runs
+    python focus.py conditions <file> <qualname> <line,...>  what leads to each line
 
 prints JSON with:
   source       the function's code (it may be buggy: the docstring is the spec)
@@ -135,6 +137,77 @@ def context(package, file, qualname):
     }
 
 
+def coverage(package, test_file):
+    """Lines of the package executed when running one test file (Python 3.12+)."""
+    import os
+    sys.path.insert(0, os.getcwd())
+    import pytest
+    root = os.path.realpath(package) + os.sep
+    executed = set()
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:
+        return None
+    tool = monitoring.COVERAGE_ID
+
+    def on_line(code, line):
+        path = os.path.realpath(code.co_filename)
+        if path.startswith(root):
+            executed.add(f"{os.path.relpath(path, os.getcwd())}:{line}")
+        return monitoring.DISABLE
+
+    monitoring.use_tool_id(tool, "focus")
+    monitoring.register_callback(tool, monitoring.events.LINE, on_line)
+    monitoring.set_events(tool, monitoring.events.LINE)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    saved = os.dup(1), os.dup(2)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    try:
+        pytest.main(["-q", "-p", "no:cacheprovider", "-o", "addopts=", test_file])
+    finally:
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        monitoring.set_events(tool, 0)
+    return sorted(executed)
+
+
+def conditions(file, qualname, lines):
+    """For each line, the branch conditions (if/elif/else/loops/except) that lead to it."""
+    text = Path(file).read_text()
+    source = text.splitlines()
+    node, _cls = find_node(ast.parse(text), qualname)
+    result = {}
+    if node is None:
+        return result
+
+    def header(n):
+        return source[n.lineno - 1].strip()
+
+    def walk(n, path, line):
+        for field in ("body", "orelse", "handlers", "finalbody"):
+            for child in getattr(n, field, []) or []:
+                first = getattr(child, "lineno", None)
+                last = getattr(child, "end_lineno", None)
+                if first is None or not (first <= line <= last):
+                    continue
+                step = list(path)
+                if isinstance(n, (ast.If, ast.For, ast.While, ast.With, ast.Try)) and field == "body":
+                    step.append(header(n))
+                elif isinstance(n, ast.If) and field == "orelse":
+                    if not (len(n.orelse) == 1 and isinstance(n.orelse[0], ast.If)):
+                        step.append(f"else of `{header(n)}` (that condition is false)")
+                elif isinstance(n, (ast.For, ast.While)) and field == "orelse":
+                    step.append(f"else of `{header(n)}`")
+                elif isinstance(child, ast.ExceptHandler):
+                    step.append(header(child))
+                return walk(child, step, line) if child.lineno != line else step
+        return path
+
+    for line in lines:
+        result[str(line)] = walk(node, [], line)
+    return result
+
+
 def list_functions(package):
     """Public functions and methods (plus common dunders) in source order."""
     keep_dunders = {"__init__", "__getitem__", "__setitem__", "__delitem__", "__contains__",
@@ -157,7 +230,12 @@ def list_functions(package):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "list":
+    if len(sys.argv) == 4 and sys.argv[1] == "coverage":
+        print(json.dumps(coverage(sys.argv[2], sys.argv[3])))
+    elif len(sys.argv) == 5 and sys.argv[1] == "conditions":
+        print(json.dumps(conditions(sys.argv[2], sys.argv[3],
+                                    [int(x) for x in sys.argv[4].split(",") if x])))
+    elif len(sys.argv) == 3 and sys.argv[1] == "list":
         print(json.dumps(list_functions(sys.argv[2])))
     elif len(sys.argv) == 5 and sys.argv[1] == "context":
         print(json.dumps(context(sys.argv[2], sys.argv[3], sys.argv[4])))

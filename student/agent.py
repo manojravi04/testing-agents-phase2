@@ -46,6 +46,9 @@ REPAIR_MAX_CALLS = 15
 # Ablation for the report: False = same loop, but functions are taken in source order
 # and the prompt gets no mutation-analysis lines (shows what the mutation guidance adds).
 FOCUS_USE_MUTANTS = True
+# Coverage-guided second pass: if the first tests never execute some of the function's
+# unchecked lines, ask once more for tests that reach them (naming the branch conditions).
+FOCUS_REACH_PASS = True
 VERDICT_LOG = []
 CRASH_ERRORS = {
     "TypeError", "AttributeError", "NameError", "UnboundLocalError", "ImportError",
@@ -1388,9 +1391,31 @@ specification, never the code's current behaviour.
   clearly past it.
 - A missing key or value raises the documented exception (for example KeyError); check it with
   `pytest.raises` instead of expecting False or None.
+- Assert exact results and the full state afterwards (for example `list(s) == [1, 2, 3]`, the exact
+  returned value, the exact size), not only a length or a truthy value: weak asserts miss bugs.
+- Make sure every unchecked line listed above actually runs in at least one test: look at the
+  conditions in the code that lead to it (an argument value, a call form, a state) and set them up.
 - Do not call private names (starting with `_`) or check private attributes. If the function under
   test is private, test it through the public methods that use it (for example `add`, `update` or
   item access), with enough data to reach the unchecked lines.
+
+Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
+
+REACH_TEMPLATE = """{prompt}
+
+## Lines your first tests did not reach
+Your first test file called `{qualname}` but never executed these lines, so a bug on them cannot
+be found:
+{lines}
+
+Write a NEW complete test file with 3 to 6 tests that make these lines run. Choose the arguments,
+call form or earlier operations that make the listed conditions true. Do not repeat the earlier
+tests. Expected values still come only from the documentation.
+
+Your earlier tests, for reference:
+```python
+{code}
+```
 
 Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
 
@@ -1500,6 +1525,55 @@ def _boundaries_for(env, file, source_lines):
     return found[:8]
 
 
+def _write_check_repair(model, env, task, prompt, path, entry, check):
+    """Ask for a test file, save it, run it, give one repair attempt if tests crash.
+    Returns the code written (or None)."""
+    code = _ask_for_tests(model, prompt)
+    entry["written"] = bool(code)
+    if not code:
+        return None
+    _write_file(env, path, code)
+    result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
+    crashes = [t for t in result.get("failing", []) if t.get("error") in CRASH_ERRORS]
+    if result.get("broken") or crashes:
+        error = result.get("collection_error") or "\n\n".join(
+            f"{t['name']}: {t['message']}" for t in crashes[:4])
+        entry["repaired"] = True
+        fixed = _ask_for_tests(model, REPAIR_TEMPLATE.format(
+            prompt=prompt, error=error[:2500], code=code[:5000]))
+        if fixed:
+            code = fixed
+            _write_file(env, path, fixed)
+            result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
+    entry["tests"] = result.get("total", 0)
+    entry["failing"] = len(result.get("failing", []))
+    if FOCUS_VERIFY_PER_FILE and result.get("failing") and not result.get("broken"):
+        _verify_failing_tests(model, env, task, target=path, limit=FOCUS_VERIFY_PER_FILE)
+    return code
+
+
+def _unreached_lines(env, task, target, test_path, focus):
+    """The function's unchecked lines that the new test file never executes, each with the
+    branch conditions that lead to it (coverage-guided test generation)."""
+    executed = _json_from(env, f"python {focus} coverage {shlex.quote(task.package)} "
+                               f"{shlex.quote(test_path)}")
+    if executed is None:
+        return []
+    executed = set(executed)
+    lines = sorted({m["line"] for m in target["survivors"]
+                    if f"{target['file']}:{m['line']}" not in executed})[:6]
+    if not lines:
+        return []
+    conds = _json_from(env, f"python {focus} conditions {shlex.quote(target['file'])} "
+                            f"{shlex.quote(target['qualname'])} {','.join(map(str, lines))}") or {}
+    described = []
+    for line in lines:
+        path = conds.get(str(line)) or []
+        when = " -> ".join(f"`{c}`" for c in path) if path else "(always, once the function runs)"
+        described.append(f"- line {line}: runs only when {when}")
+    return described
+
+
 def _focused_loop(model, env, task):
     """One short conversation per function: write tests, run them, fix tests that crash,
     then have each failing test checked against the documentation (_verify_failing_tests)."""
@@ -1542,26 +1616,20 @@ def _focused_loop(model, env, task):
             mutants=mutants, boundaries=boundaries, docs=ctx.get("docs") or "(no passages found)",
             example=ctx.get("example") or "(none)", package=task.package, path=path)
         try:
-            code = _ask_for_tests(model, prompt)
-            entry["written"] = bool(code)
-            if not code:
-                continue
-            _write_file(env, path, code)
-            result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
-            crashes = [t for t in result.get("failing", []) if t.get("error") in CRASH_ERRORS]
-            if result.get("broken") or crashes:
-                error = result.get("collection_error") or "\n\n".join(
-                    f"{t['name']}: {t['message']}" for t in crashes[:4])
-                entry["repaired"] = True
-                fixed = _ask_for_tests(model, REPAIR_TEMPLATE.format(
-                    prompt=prompt, error=error[:2500], code=code[:5000]))
-                if fixed:
-                    _write_file(env, path, fixed)
-                    result = _json_from(env, f"python {check} --check {shlex.quote(path)}") or {}
-            entry["tests"] = result.get("total", 0)
-            entry["failing"] = len(result.get("failing", []))
-            if FOCUS_VERIFY_PER_FILE and result.get("failing") and not result.get("broken"):
-                _verify_failing_tests(model, env, task, target=path, limit=FOCUS_VERIFY_PER_FILE)
+            code = _write_check_repair(model, env, task, prompt, path, entry, check)
+            if code and FOCUS_REACH_PASS and target["survivors"] \
+                    and getattr(model, "tokens_left", 10 ** 9) > 2 * FOCUS_MIN_TOKENS:
+                unreached = _unreached_lines(env, task, target, path, focus)
+                entry["unreached"] = len(unreached)
+                if unreached:
+                    reach_path = path[:-3] + "_reach.py"
+                    reach_prompt = REACH_TEMPLATE.format(
+                        prompt=prompt.rsplit("\nReply with one bash tool call", 1)[0],
+                        qualname=target["qualname"], lines="\n".join(unreached),
+                        code=code[:2500], path=reach_path)
+                    reach_entry = {}
+                    _write_check_repair(model, env, task, reach_prompt, reach_path, reach_entry, check)
+                    entry["reach_tests"] = reach_entry.get("tests", 0)
         except LimitsExceeded:
             print("Focused loop: token budget used up.")
             break

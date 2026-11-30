@@ -172,6 +172,47 @@ def main():
                 change = f'{m["file"]}:{m["line"]} {m["original"]} -> {m["replacement"] or "(removed)"}'
                 for n in fixed:
                     state["repairable"].setdefault(n, []).append(change)
+                if fixed:
+                    state.setdefault("fixers", {})[m["id"]] = len(fixed)
+        # 3. Several bugs at once: apply every confirmed single fix together, then see
+        #    which still-unexplained failing tests pass. A test that touches two bugs can
+        #    only pass once both are fixed.
+        all_tried = all(m["id"] in set(state["tried"]) for m in candidates)
+        if failing and all_tried and "combined" not in state and state.get("fixers"):
+            by_id = {m["id"]: m for m in mutants}
+            chosen, used = [], set()
+            for mid, _count in sorted(state["fixers"].items(), key=lambda kv: -kv[1]):
+                m = by_id.get(mid)
+                if m is None or (m["file"], m["start"]) in used:
+                    continue
+                used.add((m["file"], m["start"]))
+                chosen.append(m)
+            originals = {}
+            for m in sorted(chosen, key=lambda m: -m["start"]):
+                path = Path(dirs[0]) / m["file"]
+                originals.setdefault(path, path.read_text())
+                text = path.read_text()
+                path.write_text(text[:m["start"]] + m["replacement"] + text[m["end"]:])
+            check = tmp / "combined_existing.json"
+            pid = fork_pytest(dirs[0], ["tests"], str(check))
+            list(wait_all({pid: (None, time.time())}, 120))
+            existing = json.loads(check.read_text()) if check.exists() else {}
+            recovered = []
+            if existing and not any(o == "failed" for o in existing.values()):
+                rest = [n for n in failing if n not in state["repairable"]]
+                out = tmp / "combined.json"
+                pid = fork_pytest(dirs[0], rest, str(out))
+                list(wait_all({pid: (None, time.time())}, 120))
+                outcome = json.loads(out.read_text()) if out.exists() else {}
+                recovered = [n for n in rest if outcome.get(n) == "passed"]
+                for n in recovered:
+                    state["repairable"].setdefault(n, []).append(
+                        f"several fixes together ({len(chosen)} small changes)")
+            for path, text in originals.items():
+                path.write_text(text)
+            state["combined"] = {"fixes": len(chosen), "recovered": len(recovered),
+                                 "existing_tests_pass": bool(existing) and not any(
+                                     o == "failed" for o in existing.values())}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try:
@@ -180,13 +221,15 @@ def main():
             pass
 
     tried_ids = set(state.get("tried", []))
-    done = len(tried_ids) >= len(candidates) or not state.get("failing")
+    done = (len(tried_ids) >= len(candidates) and "combined" in state) or not state.get("failing") \
+        or (len(tried_ids) >= len(candidates) and not state.get("fixers"))
     # All mutants on lines the existing tests do not check have been tried (the rest are
     # mutants the analysis has not judged yet): enough to decide when time runs short.
     known_done = all(m["id"] in tried_ids for m in candidates
                      if results.get(m["id"]) in ("survived", "uncovered"))
     print(json.dumps({"done": done, "known_done": known_done or done,
                       "tried": len(tried_ids), "candidates": len(candidates),
+                      "combined": state.get("combined"),
                       "failing": state.get("failing", []),
                       "repairable": state.get("repairable", {})}))
 

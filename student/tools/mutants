@@ -4,8 +4,8 @@
 Usage: mutants [--target TEXT] [--time SECONDS] [--top N] [--json]
 
 Makes small changes (mutants) to the package's code, one at a time: comparison
-swaps (< <=, == !=), arithmetic swaps (+ -), and/or, removed `not`, constants +-1,
-True/False, min/max. Runs the existing tests in tests/ against each mutant.
+swaps (< <=, == !=), arithmetic swaps (+ -), and/or, removed or added `not`,
+constants +-1, True/False, min/max. Runs the existing tests in tests/ against each mutant.
 A mutant that no test fails on "survives": that line is not checked by the
 existing tests, so a bug there would go unnoticed. Write new tests there first.
 "not run by tests" means no existing test even executes that line.
@@ -46,6 +46,7 @@ OP_SWAPS = {
     "<<": [">>"], ">>": ["<<"], "&": ["|"], "|": ["&"],
 }
 RISKY = {"*", "/", "//", "in", "not", "is"}
+NEGATABLE = {"if", "elif", "while"}
 NAME_SWAPS = {"and": ["or"], "or": ["and"], "True": ["False"], "False": ["True"],
               "min": ["max"], "max": ["min"]}
 
@@ -124,7 +125,12 @@ def generate(package: Path) -> list[dict]:
                 options = [(start, end, r) for r in OP_SWAPS[tok.string]]
             elif tok.type == tokenize.NAME:
                 s = tok.string
-                if s in NAME_SWAPS:
+                if s in NEGATABLE and nxt not in ("not", ":", "") and i + 1 < len(tokens) \
+                        and tokens[i + 1].start[0] == line:
+                    # Negate the condition or value that follows (the opposite of removing a `not`).
+                    at = offsets[line - 1] + tokens[i + 1].start[1]
+                    options = [(at, at, "not ")]
+                elif s in NAME_SWAPS:
                     options = [(start, end, r) for r in NAME_SWAPS[s]]
                 elif s == "is" and nxt == "not":
                     options = [(start, tokens[i + 1].end[1] + offsets[line - 1], "is")]
@@ -144,7 +150,7 @@ def generate(package: Path) -> list[dict]:
                 options = [(start, end, str(value + 1))]
                 if value > 0:
                     options.append((start, end, str(value - 1)))
-            risky = tok.string in RISKY
+            risky = tok.string in RISKY or tok.string in NEGATABLE
             for s, e, replacement in options:
                 if risky:
                     new = text[:s] + replacement + text[e:]
