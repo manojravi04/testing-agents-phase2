@@ -1,0 +1,45 @@
+{
+  "run": "starter",
+  "bugs": 40,
+  "bugs_found": 1,
+  "false_alarms": 2,
+  "detection_rate": 0.025,
+  "score": 0.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 5,
+      "valid_tests": 3,
+      "false_alarms": 2,
+      "false_alarm_tests": [
+        "tests_new/test_fifo.py::FIFOCacheTest::test_fifo_eviction_order",
+        "tests_new/test_fifo.py::FIFOCacheTest::test_fifo_update_does_not_change_order"
+      ],
+      "bugs_found": 1,
+      "found": [
+        "__init__-181-efd2101d"
+      ],
+      "detection_rate": 0.05,
+      "score": 0.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [
+        "no test files to measure"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "run": "starter",
+  "student": "/home/agent/harness/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 434,
+      "model_calls": 32,
+      "prompt_tokens": 406511,
+      "completion_tokens": 9326,
+      "total_tokens": 415837,
+      "token_limit": 400000,
+      "cost_usd": 0.04205,
+      "test_files": [
+        "test_fifo.py",
+        "test_lfu.py"
+      ]
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 248,
+      "model_calls": 33,
+      "prompt_tokens": 397511,
+      "completion_tokens": 2718,
+      "total_tokens": 400229,
+      "token_limit": 400000,
+      "cost_usd": 0.040159,
+      "test_files": []
+    }
+  ],
+  "cost_usd": 0.082209,
+  "total_tokens": 816066
+}

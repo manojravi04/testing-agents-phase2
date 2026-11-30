@@ -1,0 +1,12 @@
+{
+  "project": "sortedcontainers",
+  "exit_status": "Submitted",
+  "seconds": 248,
+  "model_calls": 33,
+  "prompt_tokens": 397511,
+  "completion_tokens": 2718,
+  "total_tokens": 400229,
+  "token_limit": 400000,
+  "cost_usd": 0.040159,
+  "test_files": []
+}

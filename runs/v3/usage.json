@@ -1,0 +1,32 @@
+{
+  "run": "v3",
+  "student": "/home/agent/harness/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 427,
+      "model_calls": 20,
+      "prompt_tokens": 331619,
+      "completion_tokens": 2475,
+      "total_tokens": 334094,
+      "token_limit": 400000,
+      "cost_usd": 0.033533,
+      "test_files": []
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 490,
+      "model_calls": 29,
+      "prompt_tokens": 333698,
+      "completion_tokens": 1760,
+      "total_tokens": 335458,
+      "token_limit": 400000,
+      "cost_usd": 0.033634,
+      "test_files": []
+    }
+  ],
+  "cost_usd": 0.067167,
+  "total_tokens": 669552
+}

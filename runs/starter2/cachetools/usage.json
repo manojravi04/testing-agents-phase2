@@ -1,0 +1,14 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 124,
+  "model_calls": 27,
+  "prompt_tokens": 402864,
+  "completion_tokens": 3863,
+  "total_tokens": 406727,
+  "token_limit": 400000,
+  "cost_usd": 0.040866,
+  "test_files": [
+    "test_fifo_bug.py"
+  ]
+}

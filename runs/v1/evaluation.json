@@ -1,0 +1,45 @@
+{
+  "run": "v1",
+  "bugs": 40,
+  "bugs_found": 0,
+  "false_alarms": 4,
+  "detection_rate": 0.0,
+  "score": -2.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 4,
+      "valid_tests": 0,
+      "false_alarms": 4,
+      "false_alarm_tests": [
+        "tests_new/test_ttl_getitem.py::TTLCacheGetItemTest::test_getitem_contains_boundary",
+        "tests_new/test_ttl_getitem.py::TTLCacheGetItemTest::test_getitem_expired_boundary",
+        "tests_new/test_ttl_getitem.py::TTLCacheGetItemTest::test_getitem_iter_boundary",
+        "tests_new/test_ttl_getitem.py::TTLCacheGetItemTest::test_getitem_not_in_cache"
+      ],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": -2.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [
+        "3 file(s) could not be collected: <collection>::tests_new/test_sorteddict.py, <collection>::tests_new/test_sortedlist_add.py, <collection>::tests_new/test_sortedset.py"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    }
+  ]
+}

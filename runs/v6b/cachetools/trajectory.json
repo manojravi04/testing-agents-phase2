@@ -1,0 +1,183 @@
+{
+ "focused_loop": [
+  {
+   "function": "cached",
+   "written": true,
+   "repaired": true,
+   "tests": 6,
+   "failing": 1
+  },
+  {
+   "function": "cachedmethod",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TLRUCache.expire",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "TLRUCache.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 7,
+   "failing": 2
+  },
+  {
+   "function": "TLRUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "TTLCache.__getitem__",
+   "written": true,
+   "tests": 9,
+   "failing": 5
+  },
+  {
+   "function": "TLRUCache.__iter__",
+   "written": true,
+   "tests": 9,
+   "failing": 0
+  },
+  {
+   "function": "fifo_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "lfu_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "lru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "mru_cache",
+   "written": true,
+   "tests": 10,
+   "failing": 10
+  },
+  {
+   "function": "rr_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "ttl_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "LFUCache.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 7
+  },
+  {
+   "function": "LFUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TLRUCache._Item",
+   "skipped": "no source"
+  },
+  {
+   "function": "TLRUCache.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "TLRUCache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TTLCache.__contains__",
+   "written": true,
+   "tests": 10,
+   "failing": 4
+  },
+  {
+   "function": "TTLCache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "TTLCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 7,
+   "failing": 3
+  },
+  {
+   "function": "_DefaultSize.__getitem__",
+   "written": false
+  }
+ ],
+ "verdicts": [],
+ "repair_check": {
+  "failing": 52,
+  "repairable": 9,
+  "dropped": 43,
+  "finished": true,
+  "tried": 68,
+  "candidates": 68,
+  "repairs": {
+   "tests_new/test_focus_14_lfucache_getitem.py::test_lfu_getitem_access_after_eviction": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::test_lfu_getitem_access_pattern_with_three_keys": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::test_lfu_getitem_fresh_key_vs_used_key": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::test_lfu_getitem_multiple_accesses_before_eviction": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::test_lfu_getitem_reaccess_evicted_key": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_setitem.py::test_lfu_setitem_access_without_set": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_setitem.py::test_lfu_setitem_frequency_increases_on_access": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_setitem.py::test_lfu_setitem_update_existing_key": [
+    "cachetools/__init__.py:181 += -> -=",
+    "cachetools/__init__.py:181 1 -> 0",
+    "cachetools/__init__.py:186 1 -> 2"
+   ],
+   "tests_new/test_focus_06_ttlcache_getitem.py::TTLCacheGetItemTest::test_expired_key_raises_keyerror": [
+    "cachetools/__init__.py:416 <= -> <"
+   ]
+  }
+ }
+}

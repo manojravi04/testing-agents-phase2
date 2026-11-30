@@ -1,0 +1,30 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 2152,
+  "model_calls": 28,
+  "prompt_tokens": 64868,
+  "completion_tokens": 59842,
+  "total_tokens": 124710,
+  "token_limit": 400000,
+  "cost_usd": 0.015463,
+  "test_files": [
+    "test_focus_01_cached.py",
+    "test_focus_02_cachedmethod.py",
+    "test_focus_02_cachedmethod_reach.py",
+    "test_focus_03_tlrucache_expire.py",
+    "test_focus_04_tlrucache_iter.py",
+    "test_focus_06_lfucache_getitem.py",
+    "test_focus_07_fifo_cache.py",
+    "test_focus_08_lfu_cache.py",
+    "test_focus_09_rr_cache.py",
+    "test_focus_10_ttl_cache.py",
+    "test_focus_11_cache_setitem.py",
+    "test_focus_12_lfucache_setitem.py",
+    "test_focus_14_tlrucache_contains.py",
+    "test_focus_15_tlrucache_delitem.py",
+    "test_focus_16_tlrucache_setitem.py",
+    "test_focus_17_ttlcache_getitem.py",
+    "test_focus_18_ttlcache_iter.py"
+  ]
+}

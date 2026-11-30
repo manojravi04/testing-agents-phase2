@@ -1,0 +1,65 @@
+{
+  "run": "v10",
+  "bugs": 40,
+  "bugs_found": 4,
+  "false_alarms": 20,
+  "detection_rate": 0.1,
+  "score": -6.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 207,
+      "valid_tests": 187,
+      "false_alarms": 20,
+      "false_alarm_tests": [
+        "tests_new/test_focus_03_cached_cache_clear_673.py::test_cache_clear_multiple_calls",
+        "tests_new/test_focus_03_cached_cache_clear_673.py::test_cache_clear_resets_counters",
+        "tests_new/test_focus_03_cached_cache_clear_673.py::test_cache_clear_with_none_cache_info_true",
+        "tests_new/test_focus_14_tlrucache_getitem.py::test_tlrucache_getitem_exactly_at_expiry",
+        "tests_new/test_focus_16_ttlcache_getitem.py::test_multiple_items_with_different_expiry",
+        "tests_new/test_try2_01_cached_wrapper_668.py::test_cached_wrapper_none_cache_info_true_cache_clear_resets_counters",
+        "tests_new/test_try2_01_cached_wrapper_668.py::test_cached_wrapper_none_cache_info_true_cache_info_after_first_call",
+        "tests_new/test_try2_01_cached_wrapper_668.py::test_cached_wrapper_none_cache_info_true_cache_info_after_multiple_calls",
+        "tests_new/test_try2_01_cached_wrapper_668.py::test_cached_wrapper_none_cache_info_true_hits_stays_zero",
+        "tests_new/test_try2_01_cached_wrapper_668.py::test_cached_wrapper_none_cache_info_true_with_kwargs_different",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_cache_clear_exists",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_cache_info_method_exists",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_consecutive_clears",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_multiple_calls",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_no_calls",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_single_call",
+        "tests_new/test_try2_03_cached_cache_clear_673.py::test_cache_clear_none_cache_info_true_with_args",
+        "tests_new/test_try2_15_tlrucache_setitem.py::test_tlrucache_setitem_boundary_exact",
+        "tests_new/test_try2_18_lfucache_getitem.py::test_lfu_getitem_cache_size_after_operations",
+        "tests_new/test_try2_22_tlrucache_delitem.py::test_delitem_with_zero_expiration"
+      ],
+      "bugs_found": 3,
+      "found": [
+        "__init__-181-efd2101d",
+        "func-106-548ffabe",
+        "__init__-546-1f452b90"
+      ],
+      "detection_rate": 0.15,
+      "score": -7.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 300,
+      "valid_tests": 300,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 1,
+      "found": [
+        "sortedlist-1946-a9b457f5"
+      ],
+      "detection_rate": 0.05,
+      "score": 1.0
+    }
+  ]
+}

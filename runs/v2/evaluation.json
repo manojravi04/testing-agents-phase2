@@ -1,0 +1,44 @@
+{
+  "run": "v2",
+  "bugs": 40,
+  "bugs_found": 1,
+  "false_alarms": 2,
+  "detection_rate": 0.025,
+  "score": 0.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 5,
+      "valid_tests": 4,
+      "false_alarms": 1,
+      "false_alarm_tests": [
+        "tests_new/test_ttl_cache.py::test_ttl_cache_expiry_boundary"
+      ],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": -0.5
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 22,
+      "valid_tests": 21,
+      "false_alarms": 1,
+      "false_alarm_tests": [
+        "tests_new/test_sortedlist_count_bug.py::test_count_mixed_range"
+      ],
+      "bugs_found": 1,
+      "found": [
+        "sortedlist-1253-a2aae0c6"
+      ],
+      "detection_rate": 0.05,
+      "score": 0.5
+    }
+  ]
+}

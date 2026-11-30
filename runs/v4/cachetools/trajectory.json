@@ -1,0 +1,150 @@
+{
+ "focused_loop": [
+  {
+   "function": "cached",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "cachedmethod",
+   "written": false
+  },
+  {
+   "function": "TLRUCache.expire",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "TLRUCache.__getitem__",
+   "written": true,
+   "tests": 11,
+   "failing": 5
+  },
+  {
+   "function": "TLRUCache.__setitem__",
+   "written": true,
+   "tests": 7,
+   "failing": 2
+  },
+  {
+   "function": "TTLCache.__getitem__",
+   "written": true,
+   "tests": 7,
+   "failing": 0
+  },
+  {
+   "function": "TLRUCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 9
+  },
+  {
+   "function": "fifo_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "lfu_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 11,
+   "failing": 4
+  },
+  {
+   "function": "lru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "mru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 2
+  },
+  {
+   "function": "rr_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 3
+  },
+  {
+   "function": "ttl_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 13,
+   "failing": 13
+  },
+  {
+   "function": "LFUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "LFUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "Cache.__setitem__",
+   "written": true,
+   "tests": 9,
+   "failing": 4
+  },
+  {
+   "function": "TLRUCache._Item",
+   "skipped": "no source"
+  },
+  {
+   "function": "TLRUCache.__contains__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 7
+  },
+  {
+   "function": "TLRUCache.__delitem__",
+   "written": true,
+   "tests": 7,
+   "failing": 1
+  },
+  {
+   "function": "TTLCache.__contains__",
+   "written": true,
+   "tests": 10,
+   "failing": 6
+  },
+  {
+   "function": "TTLCache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TTLCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "_DefaultSize.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 16,
+   "failing": 0
+  }
+ ]
+}

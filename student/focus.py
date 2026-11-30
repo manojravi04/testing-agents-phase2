@@ -19,8 +19,7 @@ import re
 import sys
 from pathlib import Path
 
-DOC_LIMIT = 3200
-INTRO_LIMIT = 1000  # a section's opening paragraphs often state rules shared by all its entries
+DOC_LIMIT = 2200
 EXAMPLE_LIMIT = 1400
 SOURCE_LIMIT = 3500
 
@@ -58,74 +57,8 @@ def class_info(text, cls):
     return "\n".join(lines)
 
 
-_UNDERLINE = re.compile(r"^([=\-~^*+#\"'`:.])\1{2,}\s*$")
-
-
-def _heading_at(lines, j):
-    """The heading title if line j is a section heading (reST underlined, or Markdown #)."""
-    raw = lines[j]
-    text = raw.strip()
-    if raw[:1].isspace():
-        return None  # indented: inside a code block or directive body
-    if re.match(r"#{1,6} ", raw):
-        return text.lstrip("#").strip() or None
-    if text and not _UNDERLINE.match(text) and j + 1 < len(lines):
-        under = lines[j + 1].strip()
-        if _UNDERLINE.match(under) and len(under) >= max(3, len(text) - 2):
-            return text
-    return None
-
-
-def section_intro(lines, before):
-    """(heading line, title, text) of the opening paragraphs of the section that contains
-    line `before`, when they lie outside the passage itself; None otherwise."""
-    for j in range(min(before, len(lines) - 1), -1, -1):
-        title = _heading_at(lines, j)
-        if title is None:
-            continue
-        k = j + 1
-        while k < len(lines) and (_UNDERLINE.match(lines[k].strip()) or not lines[k].strip()):
-            k += 1
-        body = []
-        while k < len(lines) and k < before:
-            line = lines[k]
-            if _heading_at(lines, k) is not None:
-                break
-            if line.startswith(".. ") and not line.startswith((".. note", ".. warning",
-                                                               ".. module", ".. currentmodule")):
-                break  # the first entry (function/class directive) ends the introduction
-            if not line.startswith(".. module") and not line.startswith(".. currentmodule"):
-                body.append(line)
-            k += 1
-        text = "\n".join(body).strip()
-        if len(text) < 80:
-            return None
-        return (j, title, text[:INTRO_LIMIT])
-    return None
-
-
-DEFINES = re.compile(r"^\s*(\.\. (auto)?(class|function|method|decorator|attribute|data|exception)::"
-                     r"|#{1,6}\s|def\s|class\s)")
-
-
-def _find_passage(lines, pattern, start=0):
-    """Index of the line that documents the term (a definition directive or heading), else the
-    first line that mentions it; and whether it is a definition. Searches from `start`."""
-    first = None
-    for i in range(start, len(lines)):
-        line = lines[i]
-        if not pattern.search(line):
-            continue
-        if DEFINES.match(line) or _heading_at(lines, i) is not None:
-            return i, True
-        if first is None:
-            first = i
-    return first, False
-
-
 def doc_passages(qualname, roots):
-    """Passages of the documentation that document the class or the method, each preceded by
-    the opening paragraphs of its section (where shared rules such as defaults are stated)."""
+    """Passages of the documentation that mention the class or the method."""
     parts = qualname.split(".")
     terms = []
     if len(parts) >= 2:
@@ -142,45 +75,28 @@ def doc_passages(qualname, roots):
             files.append(path)
         elif path.is_dir():
             files.extend(sorted(p for p in path.rglob("*") if p.suffix in (".rst", ".md", ".txt")))
-    texts = {}
-    for path in files:
-        try:
-            texts[path] = path.read_text(errors="replace").splitlines()
-        except OSError:
-            pass
-    owner = parts[-2] if len(parts) >= 2 and not parts[-2].startswith("_") else None
-    chunks, used, seen, total = [], set(), set(), 0
+    chunks, used, total = [], set(), 0
     for term in terms:
         pattern = re.compile(r"\b" + re.escape(term) + r"\b")
-        for path, lines in texts.items():
-            begin = 0
-            if owner and term == name:
-                # a method: look for it after its class's own documentation, not another class's
-                at, defined = _find_passage(lines, re.compile(r"\b" + re.escape(owner) + r"\b"))
-                if at is not None and defined:
-                    begin = at
-            i, is_definition = _find_passage(lines, pattern, begin)
-            if i is None:
+        for path in files:
+            try:
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
                 continue
-            start, end = max(0, i - 2), min(len(lines), i + 14)
-            key = (str(path), start // 10)
-            if key in used:
-                continue
-            used.add(key)
-            if is_definition:
-                intro = section_intro(lines, start)
-                if intro and (str(path), intro[0]) not in used:
-                    used.add((str(path), intro[0]))
-                    chunks.append(f"[{path.name}, introduction of the section \"{intro[1]}\"]\n{intro[2]}")
-                    total += len(chunks[-1])
-            chunk = f"[{path.name}]\n" + "\n".join(lines[start:end]).strip()
-            if chunk in seen:
-                continue
-            seen.add(chunk)
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > DOC_LIMIT:
-                return "\n\n".join(chunks)[:DOC_LIMIT]
+            for i, line in enumerate(lines):
+                if not pattern.search(line):
+                    continue
+                start, end = max(0, i - 2), min(len(lines), i + 14)
+                key = (str(path), start // 10)
+                if key in used:
+                    continue
+                used.add(key)
+                chunk = f"[{path.name}]\n" + "\n".join(lines[start:end]).strip()
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > DOC_LIMIT:
+                    return "\n\n".join(chunks)[:DOC_LIMIT]
+                break  # one passage per file per term
     return "\n\n".join(chunks)[:DOC_LIMIT]
 
 
@@ -292,23 +208,6 @@ def conditions(file, qualname, lines):
     return result
 
 
-def inner_functions(file, qualname):
-    """Functions defined inside `qualname` (e.g. the wrappers a decorator builds), each with its
-    line range and the branch conditions under which that version is the one created."""
-    text = Path(file).read_text()
-    node, _cls = find_node(ast.parse(text), qualname)
-    if node is None:
-        return []
-    found = []
-    for child in ast.walk(node):
-        if child is not node and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found.append({"name": child.name, "start": child.lineno, "end": child.end_lineno})
-    paths = conditions(file, qualname, [f["start"] for f in found])
-    for f in found:
-        f["conditions"] = paths.get(str(f["start"]), [])
-    return found
-
-
 def private_helpers(package, tests_dir="tests"):
     """Private methods the project's own tests call (e.g. a self-check), with call counts."""
     import collections
@@ -364,8 +263,6 @@ if __name__ == "__main__":
     elif len(sys.argv) == 5 and sys.argv[1] == "conditions":
         print(json.dumps(conditions(sys.argv[2], sys.argv[3],
                                     [int(x) for x in sys.argv[4].split(",") if x])))
-    elif len(sys.argv) == 4 and sys.argv[1] == "inner":
-        print(json.dumps(inner_functions(sys.argv[2], sys.argv[3])))
     elif len(sys.argv) == 3 and sys.argv[1] == "list":
         print(json.dumps(list_functions(sys.argv[2])))
     elif len(sys.argv) == 5 and sys.argv[1] == "context":

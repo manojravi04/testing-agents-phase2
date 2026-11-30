@@ -1,0 +1,168 @@
+{
+ "focused_loop": [
+  {
+   "function": "cached",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "cachedmethod",
+   "written": true,
+   "tests": 13,
+   "failing": 1
+  },
+  {
+   "function": "TLRUCache.expire",
+   "written": true,
+   "tests": 0,
+   "failing": 0
+  },
+  {
+   "function": "TLRUCache.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "TLRUCache.__setitem__",
+   "written": true,
+   "tests": 9,
+   "failing": 3
+  },
+  {
+   "function": "TTLCache.__getitem__",
+   "written": true,
+   "tests": 9,
+   "failing": 0
+  },
+  {
+   "function": "TLRUCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 7
+  },
+  {
+   "function": "fifo_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 10
+  },
+  {
+   "function": "lfu_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "lru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "mru_cache",
+   "written": true,
+   "tests": 11,
+   "failing": 10
+  },
+  {
+   "function": "rr_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "ttl_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 6,
+   "failing": 6
+  },
+  {
+   "function": "LFUCache.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "LFUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "TLRUCache._Item",
+   "skipped": "no source"
+  },
+  {
+   "function": "TLRUCache.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TLRUCache.__delitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "TTLCache.__contains__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "TTLCache.__delitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 5
+  },
+  {
+   "function": "TTLCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 8
+  },
+  {
+   "function": "_DefaultSize.__getitem__",
+   "written": false
+  }
+ ],
+ "verdicts": [],
+ "repair_check": {
+  "failing": 40,
+  "repairable": 4,
+  "dropped": 36,
+  "finished": true,
+  "tried": 68,
+  "candidates": 68,
+  "repairs": {
+   "tests_new/test_focus_14_lfucache_getitem.py::TestLFUCacheGetItem::test_access_count_affects_eviction_order": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::TestLFUCacheGetItem::test_cache_grows_beyond_initial_limit": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_14_lfucache_getitem.py::TestLFUCacheGetItem::test_multiple_accesses_build_frequency": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_setitem.py::test_lfu_setitem_with_different_frequencies": [
+    "cachetools/__init__.py:181 += -> -="
+   ]
+  }
+ }
+}

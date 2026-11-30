@@ -1,0 +1,16 @@
+{
+  "project": "sortedcontainers",
+  "exit_status": "Submitted",
+  "seconds": 271,
+  "model_calls": 26,
+  "prompt_tokens": 364937,
+  "completion_tokens": 8388,
+  "total_tokens": 373325,
+  "token_limit": 400000,
+  "cost_usd": 0.037752,
+  "test_files": [
+    "test_sorteddict.py",
+    "test_sortedlist_add.py",
+    "test_sortedset.py"
+  ]
+}

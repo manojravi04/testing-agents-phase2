@@ -1,0 +1,164 @@
+{
+ "focused_loop": [
+  {
+   "function": "SortedList.count",
+   "written": true,
+   "tests": 11,
+   "failing": 10
+  },
+  {
+   "function": "SortedKeyList.discard",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "SortedKeyList._expand",
+   "written": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "SortedKeyList.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "SortedSet.count",
+   "written": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "SortedList.__contains__",
+   "written": true,
+   "tests": 12,
+   "failing": 11
+  },
+  {
+   "function": "SortedList._expand",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "SortedList._check",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "SortedKeyList.irange_key",
+   "written": true,
+   "tests": 10,
+   "failing": 8
+  },
+  {
+   "function": "SortedList.pop",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "SortedList.index",
+   "written": true,
+   "tests": 11,
+   "failing": 4
+  },
+  {
+   "function": "SortedList.bisect_left",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "SortedList.discard",
+   "written": true,
+   "tests": 10,
+   "failing": 8
+  },
+  {
+   "function": "SortedSet.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 8
+  },
+  {
+   "function": "SortedList.__delitem__",
+   "written": true,
+   "tests": 17,
+   "failing": 5
+  },
+  {
+   "function": "SortedSet.difference_update",
+   "written": true,
+   "tests": 13,
+   "failing": 0
+  },
+  {
+   "function": "SortedDict.update",
+   "written": true,
+   "tests": 13,
+   "failing": 0
+  },
+  {
+   "function": "SortedKeyList.update",
+   "written": true,
+   "tests": 13,
+   "failing": 2
+  },
+  {
+   "function": "SortedList.update",
+   "written": true,
+   "tests": 12,
+   "failing": 0
+  },
+  {
+   "function": "SortedSet.update",
+   "written": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "SortedKeyList._check",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 8
+  },
+  {
+   "function": "SortedKeyList.__init__",
+   "written": true,
+   "tests": 9,
+   "failing": 0
+  },
+  {
+   "function": "SortedKeyList.index",
+   "written": true,
+   "repaired": true,
+   "tests": 12,
+   "failing": 2
+  },
+  {
+   "function": "SortedKeyList.remove",
+   "written": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "SortedList.__init__",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "SortedList.clear",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  }
+ ],
+ "verdicts": []
+}

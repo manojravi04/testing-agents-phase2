@@ -52,10 +52,6 @@ FOCUS_REACH_PASS = True
 # Second tries: once every function has its first tests, spend the remaining budget on a
 # second, different set of tests per function (runs find different bugs; keep all valid tests).
 FOCUS_SECOND_TRIES = True
-# Branch targets: a function whose unchecked lines sit in several inner functions (a decorator
-# building a different wrapper per option) is split into one target per inner function.
-FOCUS_SPLIT_BRANCHES = True
-SPLIT_MAX_PARTS = 4
 VERDICT_LOG = []
 CRASH_ERRORS = {
     "TypeError", "AttributeError", "NameError", "UnboundLocalError", "ImportError",
@@ -1397,25 +1393,8 @@ specification, never the code's current behaviour.
 - Never justify an expected value by the implementation (for example "timer() <= expires is True, so
   ..." or "line 670 adds 2, so ..."). If only the code tells you the answer, do not write that test.
 - If the documentation does not say what happens exactly at a boundary (for example at exactly the
-  expiry time, or exactly at maxsize), do not assert which side wins: test clearly inside it and
-  clearly past it. You may add ONE consistency test at the exact boundary that asserts no particular
-  answer, only that the different ways of observing the same fact agree with each other. Compare
-  only views the documentation says show the same thing (membership `in`, item access `obj[k]` with
-  its documented exception, `get`, iteration), for example:
-      present = k in obj
-      try:
-          obj[k]
-          found = True
-      except KeyError:
-          found = False
-      assert found == present
-      assert (k in list(obj)) == present
-  Do not compare with sizes or counts unless the documentation says they follow the same rule.
-- Defaults: if the signature or the documentation gives a default value (an argument with `=...`,
-  or "if X is omitted ..." / "the default is ..."), write one test that leaves that argument out
-  (or uses the documented short form, for example a decorator applied without parentheses) and
-  checks the default's observable effect exactly: a reported setting, a size limit, or which
-  entries remain. Use the documented default value, never one read from the code.
+  expiry time, or exactly at maxsize), do not test the exact boundary: test clearly inside it and
+  clearly past it.
 - A missing key or value raises the documented exception (for example KeyError); check it with
   `pytest.raises` instead of expecting False or None.
 - Assert exact results and the full state afterwards (for example `list(s) == [1, 2, 3]`, the exact
@@ -1548,48 +1527,7 @@ def _focus_targets(env, task):
         uncovered = sum(1 for m in survivors if m.get("status") == "uncovered")
         targets.append((-uncovered, -len({m.get("line") for m in survivors}), file, unit, survivors))
     targets.sort(key=lambda t: t[:2])
-    result = []
-    for t in targets:
-        target = {"file": t[2], "qualname": t[3], "survivors": t[4]}
-        result.extend(_split_by_inner_function(env, target) if FOCUS_SPLIT_BRANCHES else [target])
-    return result
-
-
-def _split_by_inner_function(env, target):
-    """A function that builds different inner functions on different branches (a decorator
-    choosing a wrapper by its options, a factory) gets one target per inner function with
-    unchecked lines, so each branch gets its own tests instead of sharing one short file."""
-    survivors = target["survivors"]
-    if len({m.get("line") for m in survivors}) < 2:
-        return [target]
-    focus = Path(__file__).resolve().parent / "focus.py"
-    inner = _json_from(env, f"python {shlex.quote(str(focus))} inner "
-                            f"{shlex.quote(target['file'])} {shlex.quote(target['qualname'])}") or []
-    leaves = [f for f in inner if not any(
-        g is not f and f["start"] < g["start"] and g["end"] <= f["end"] for g in inner)]
-    if not leaves:
-        return [target]
-    groups = {}
-    for m in survivors:
-        line = m.get("line") or 0
-        home = next((f for f in leaves if f["start"] <= line <= f["end"]), None)
-        groups.setdefault(home["start"] if home else None, (home, []))[1].append(m)
-    if len(groups) < 2:
-        return [target]
-    ordered = sorted(groups.values(), key=lambda g: -len({m.get("line") for m in g[1]}))
-    keep, rest = ordered[:SPLIT_MAX_PARTS], ordered[SPLIT_MAX_PARTS:]
-    for _home, extra in rest:  # fold the smallest groups into the largest one
-        keep[0][1].extend(extra)
-    parts = []
-    for home, group in keep:
-        part = dict(target, survivors=group)
-        if home is not None:
-            path = " -> ".join(f"`{c}`" for c in home["conditions"]) or "always"
-            part["branch"] = (f"the inner function `{home['name']}` (lines {home['start']}-{home['end']}), "
-                              f"which is the one used when: {path}")
-            part["slug_suffix"] = f"{home['name']}_{home['start']}"
-        parts.append(part)
-    return parts
+    return [{"file": t[2], "qualname": t[3], "survivors": t[4]} for t in targets]
 
 
 def _plain_targets(env, task):
@@ -1700,16 +1638,7 @@ def _focused_loop(model, env, task):
                    + "\n".join(mutant_lines) + "\n") if (mutant_lines and FOCUS_USE_MUTANTS) else ""
         bounds = _boundaries_for(env, target["file"], span)
         boundaries = ("\n## Boundary values found in this code\n" + "\n".join(bounds) + "\n") if bounds else ""
-        if target.get("branch"):
-            mutants += (f"\n## The part of `{target['qualname']}` to test in this file\n"
-                        f"Test {target['branch']}. Every test must call `{target['qualname']}` with the "
-                        f"arguments or setup that make those conditions true, so this inner function is "
-                        f"the one that runs. Other branches are tested in other files. If the documentation "
-                        f"does not describe this case, only assert what the documentation still fixes "
-                        f"(for example the wrapped function's results and how often it really ran), or "
-                        f"write fewer tests.\n")
-        slug = re.sub(r"[^a-z0-9]+", "_", (target["qualname"] + "_" + target.get("slug_suffix", "")
-                                           ).lower()).strip("_")[:48]
+        slug = re.sub(r"[^a-z0-9]+", "_", target["qualname"].lower()).strip("_")[:40]
         path = f"{task.new_tests_dir}/test_focus_{number:02d}_{slug}.py"
         prompt = FOCUS_TEMPLATE.format(
             project=task.project, summary=task.summary, qualname=target["qualname"],
