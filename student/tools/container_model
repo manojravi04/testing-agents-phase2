@@ -1,0 +1,1374 @@
+#!/usr/bin/env python3
+"""container_model: randomized differential tests for container-like classes, written without a model.
+
+A container (a list, a set, a mapping, a sorted list, a cache with room to spare ...) has a behaviour that Python
+itself defines: `append`, `remove`, `pop(i)`, `del c[a:b]`, `c.index(x, a, b)`, `x in c`, `len(c)`, `c.get(k, d)` ...
+mean the same thing for every container, so a plain list, set or dict can serve as the reference model:
+
+  1. The tool finds the container-like classes of the package (they can be iterated and have a length).
+  2. It probes each class: how it is constructed, whether iteration is sorted or keeps insertion order, whether
+     it keeps duplicates, whether it takes a `key=` function, which standard operations it supports and which
+     no-argument consistency check (`_check()`, `validate()` ...) it offers.
+  3. It writes `test_auto_<class>.py` files: seeded random sequences of operations, each applied to the class and
+     to the model. Return values, exceptions, the contents and the order must agree after every step.
+     Variants run the same sequences with a `key=` function that has ties and with the structure-size constants of
+     the class (a "load factor", a "block size") turned down, so that small inputs reach the code that only runs
+     for many internal blocks.
+
+Nothing in the generated tests comes from the behaviour of the code under test except the choice of operations;
+the expectation is always the standard behaviour of a list, set or dict. A failing check is therefore a real
+disagreement. Run `oracle_check emit` on the drafts to keep only the checks that one code change would repair.
+
+Usage (in the project folder):
+  container_model [--out DIR] [--max-tests N] [--package NAME] [--classes module:Class,...] [--list]
+
+  --out DIR        where the test files are written (default tests_draft)
+  --max-tests N    at most this many test functions in total (default 1500)
+  --classes        only these classes (e.g. collections:UserList); default: every class found in the package
+  --list           only report what was found
+"""
+
+import argparse
+import json
+import importlib
+import inspect
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+
+PROBE_SECONDS = 3                 # one probing call may take this long
+TOTAL_SECONDS = 80                # no new class is probed after this many seconds (a shell command may run 120 s)
+MAX_CLASSES = 8
+SKIP_DIRS = {"tests", "test", "docs", "doc", "tests_new", "tests_draft", "build", "dist", "examples", "benchmarks",
+             "scripts", "tools", "venv", "env", "site-packages"}
+HOOK_NAMES = ("_check", "check", "_validate", "validate", "_verify", "verify", "check_invariants",
+              "_check_invariants", "assert_invariants", "_invariants", "invariants", "_sanity_check", "sanity_check",
+              "_check_integrity", "check_integrity")
+SIZE_PARAMETERS = {"maxsize", "max_size", "size", "capacity", "limit", "maxlen", "max_len", "maxlength", "length"}
+KEY_PARAMETERS = ("key", "keyfunc", "key_func", "sort_key")
+KNOB_WORDS = ("LOAD", "FACTOR", "BLOCK", "BUCKET", "CHUNK", "NODE", "LEAF", "PAGE", "SEGMENT", "FANOUT", "DEGREE",
+              "BRANCH", "SLOTS", "WIDTH", "ORDER", "THRESHOLD", "SPLIT", "CAPACITY", "GROW", "SIZE")
+TIGHT_VALUE = 8                   # structure-size constants are set to this in the "tight" variants
+BIG = 10_000
+VALUES = [5, 3, 9, 1, 7, 2, 8, 4]
+
+
+class Timeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise Timeout()
+
+
+def attempt(function, *args, **kwargs):
+    """(True, result) or (False, exception); a probing call that hangs counts as an error."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(PROBE_SECONDS)
+    try:
+        return True, function(*args, **kwargs)
+    except BaseException as error:  # noqa: BLE001 - any failure just means "not supported"
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        return False, error
+    finally:
+        signal.alarm(0)
+
+
+def works(function, *args):
+    ok, _ = attempt(function, *args)
+    return ok
+
+
+# ----------------------------------------------------------------------------------------------- discovery
+
+def find_package(root):
+    """The importable package with the most code (a folder with __init__.py that is not tests or docs)."""
+    best, best_size = None, 0
+    for child in sorted(Path(root).iterdir()):
+        if not child.is_dir() or child.name.startswith((".", "_")) or child.name in SKIP_DIRS:
+            continue
+        if not (child / "__init__.py").is_file():
+            continue
+        size = sum(path.stat().st_size for path in child.rglob("*.py") if "test" not in path.name)
+        if size > best_size:
+            best, best_size = child.name, size
+    return best
+
+
+def module_names(root, package):
+    """Dotted names of the package's modules (not tests, not private modules)."""
+    base = Path(root) / package
+    names = [package]
+    for path in sorted(base.rglob("*.py")):
+        relative = path.relative_to(base).with_suffix("")
+        parts = relative.parts
+        if any(part.startswith("test") or part in SKIP_DIRS for part in parts) or parts[-1] in ("__main__", "conftest", "setup"):
+            continue
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if not parts:
+            continue
+        names.append(".".join((package,) + parts))
+    return list(dict.fromkeys(names))
+
+
+def candidate_classes(root, package):
+    found = []
+    seen = set()
+
+    for name in module_names(root, package):
+        ok, module = attempt(importlib.import_module, name)
+
+        if not ok:
+            continue
+
+        for attribute, value in sorted(vars(module).items()):
+            if not isinstance(value, type) or value in seen or attribute.startswith("_"):
+                continue
+
+            if value.__module__ != module.__name__:
+                continue
+
+            if inspect.isabstract(value) or issubclass(value, (BaseException, type)):
+                continue
+
+            if not (hasattr(value, "__iter__") and hasattr(value, "__len__")):
+                continue
+
+            seen.add(value)
+            found.append(value)
+
+    return found
+
+
+# ------------------------------------------------------------------------------------------------ probing
+
+def _signature(function):
+    try:
+        return inspect.signature(function)
+    except (TypeError, ValueError):
+        return None
+
+
+def _required_positional(function):
+    signature = _signature(function)
+
+    if signature is None:
+        return None
+
+    return [p for p in signature.parameters.values()
+            if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+
+
+def make_empty(cls):
+    """(source text, factory) for an empty instance, or (None, None)."""
+    required = _required_positional(cls)
+    recipes = [("CLS()", lambda: cls()), ("CLS([])", lambda: cls([]))]
+
+    if required and len(required) == 1 and required[0].name.lower() in SIZE_PARAMETERS:
+        recipes = [(f"CLS({BIG})", lambda: cls(BIG))]
+    elif required:
+        return None, None
+
+    for text, make in recipes:
+        ok, instance = attempt(make)
+
+        if ok and attempt(len, instance) == (True, 0):
+            return text, make
+
+    return None, None
+
+
+METHODS = (
+    "add", "append", "insert", "update", "extend", "remove", "discard", "pop", "popitem", "clear", "copy",
+    "index", "count", "keys", "values", "items", "get", "setdefault", "bisect_left", "bisect_right", "bisect",
+    "bisect_key_left", "bisect_key_right", "irange", "irange_key", "islice", "peekitem", "union", "intersection",
+    "difference", "symmetric_difference", "difference_update", "intersection_update",
+    "symmetric_difference_update", "isdisjoint", "issubset", "issuperset", "reverse", "sort", "__getitem__",
+    "__setitem__", "__delitem__", "__reversed__", "__contains__",
+)
+
+
+def probe_methods(cls):
+    return {name: callable(getattr(cls, name, None)) for name in METHODS}
+
+
+def probe_hooks(instance):
+    hooks = []
+
+    for name in HOOK_NAMES:
+        method = getattr(instance, name, None)
+
+        if callable(method):
+            required = _required_positional(method)
+
+            if required is not None and not required and works(method):
+                hooks.append(name)
+
+    return hooks[:2]
+
+
+def find_key_parameter(cls):
+    """The name of a `key=` constructor parameter, or None."""
+    signature = _signature(cls)
+
+    if signature is None:
+        return None
+
+    for name in KEY_PARAMETERS:
+        parameter = signature.parameters.get(name)
+
+        if parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+            return name
+
+    return None
+
+
+def find_knobs(cls):
+    """[(module, class name, constant name, value)]: integer constants that size the internal structure."""
+    found = []
+
+    for owner in cls.__mro__:
+        if owner.__module__ in ("builtins", "abc", "typing", "collections.abc", "_collections_abc"):
+            continue
+
+        for name, value in sorted(vars(owner).items()):
+            if (re.fullmatch(r"[A-Z][A-Z0-9_]*", name) and isinstance(value, int) and not isinstance(value, bool)
+                    and 4 * TIGHT_VALUE <= value <= 10 ** 6 and any(word in name for word in KNOB_WORDS)
+                    and all(name != known[2] for known in found)):
+                found.append((owner.__module__, owner.__qualname__, name, value))
+
+    return found[:2]
+
+
+def range_names(cls, method):
+    """How to name the arguments of a range method: {"low", "high", "inclusive", "reverse"} or None."""
+    function = getattr(cls, method, None)
+    signature = _signature(function) if function is not None else None
+
+    if signature is None:
+        return None
+
+    names = [p.name for p in signature.parameters.values() if p.name != "self"]
+
+    if len(names) < 2:
+        return None
+
+    return {"low": names[0], "high": names[1], "inclusive": "inclusive" if "inclusive" in names else None,
+            "reverse": "reverse" if "reverse" in names else None}
+
+
+def add_value(container, add_name, value):
+    if add_name == "insert":
+        container.insert(len(container), value)
+    else:
+        getattr(container, add_name)(value)
+
+
+def probe_sequence_like(cls, empty_text, make_empty_instance, has):
+    """Capabilities of a list / set / sorted-list like class, or None if it does not behave like one."""
+    info = {"kind": "sequence", "empty": empty_text}
+    add_name = None
+
+    for name in [n for n in ("add", "append") if has[n]]:
+        instance = make_empty_instance()
+        ok, _ = attempt(getattr(instance, name), 5)
+
+        if ok and attempt(len, instance) == (True, 1) and attempt(list, instance) == (True, [5]):
+            add_name = name
+            break
+
+    if add_name is None and has["insert"]:
+        instance = make_empty_instance()
+        ok, _ = attempt(instance.insert, 0, 5)
+
+        if ok and attempt(list, instance) == (True, [5]):
+            add_name = "insert"
+
+    ok, instance = attempt(cls, [3, 1, 2])
+    from_iterable = bool(ok and attempt(lambda: sorted(instance)) == (True, [1, 2, 3]))
+    info["from_iterable"] = from_iterable
+    info["add_name"] = add_name
+
+    if add_name is None and not from_iterable:
+        return None
+
+    def fresh(values):
+        values = list(values)
+
+        if from_iterable:
+            ok, instance = attempt(cls, values)
+            return instance if ok else None
+
+        ok, instance = attempt(make_empty_instance)
+
+        if not ok:
+            return None
+
+        for value in values:
+            if not works(add_value, instance, add_name, value):
+                return None
+
+        return instance
+
+    instance = fresh(VALUES)
+
+    if instance is None:
+        return None
+
+    ok, got = attempt(list, instance)
+
+    if not ok:
+        return None
+
+    if got == sorted(VALUES):
+        info["order"] = "sorted"
+    elif got == VALUES:
+        info["order"] = "insertion"
+    elif sorted(got) == sorted(VALUES):
+        info["order"] = "unordered"
+    else:
+        return None
+
+    instance = fresh([4, 4, 4, 1])
+
+    if instance is None:
+        return None
+
+    ok, size = attempt(len, instance)
+
+    if not ok or size not in (2, 4):
+        return None
+
+    info["unique"] = size == 2
+    base = [1, 2, 3, 4, 5, 6] if info["unique"] else [1, 2, 2, 3, 4, 5, 6]
+    sample = fresh(base)
+    info["indexed"] = bool(has["__getitem__"] and sample is not None
+                           and attempt(lambda: sample[0]) == (True, list(sample)[0]))
+    ops = []
+
+    def supported(name, call):
+        target = fresh(base)
+
+        if target is not None and works(call, target):
+            ops.append(name)
+
+    if add_name:
+        supported("add", lambda c: add_value(c, add_name, 7))
+
+    supported("contains", lambda c: 2 in c)
+    supported("reversed", lambda c: list(reversed(c)))
+    update_name = "update" if has["update"] else "extend" if has["extend"] else None
+    info["update_name"] = update_name
+
+    if update_name:
+        supported("update", lambda c: getattr(c, update_name)([7, 8]))
+
+    for name in ("remove", "discard", "clear", "copy", "count"):
+        if has[name]:
+            supported(name, lambda c, name=name: getattr(c, name)(*(() if name in ("clear", "copy") else (2,))))
+
+    info["slice_steps"] = False
+
+    if info["indexed"]:
+        if has["pop"]:
+            supported("pop", lambda c: c.pop(0))
+            supported("pop_last", lambda c: c.pop())
+
+        if has["__delitem__"]:
+            supported("delitem", lambda c: c.__delitem__(0))
+            supported("delslice", lambda c: c.__delitem__(slice(0, 2)))
+
+        supported("getitem", lambda c: c[0])
+        supported("slice", lambda c: c[0:2])
+        stepped = fresh(base)
+        info["slice_steps"] = bool(stepped is not None and works(lambda: stepped[::2]) and (
+            not has["__delitem__"] or works(lambda: fresh(base).__delitem__(slice(None, None, 2)))))
+
+        if has["index"]:
+            supported("index", lambda c: c.index(2))
+            supported("index_range", lambda c: c.index(2, 0, 4))
+
+        if has["__setitem__"] and info["order"] == "insertion":
+            supported("setitem", lambda c: c.__setitem__(0, 9))
+
+        if info["order"] == "sorted":
+            if has["bisect_left"] and has["bisect_right"]:
+                supported("bisect", lambda c: (c.bisect_left(2), c.bisect_right(2)))
+
+            if has["bisect"]:
+                supported("bisect_alias", lambda c: c.bisect(2))
+
+            if has["bisect_key_left"] and has["bisect_key_right"]:
+                supported("bisect_key", lambda c: (c.bisect_key_left(2), c.bisect_key_right(2)))
+
+            if has["islice"]:
+                supported("islice", lambda c: list(c.islice(1, 4, True)))
+
+            if has["irange"]:
+                supported("irange", lambda c: list(c.irange(2, 4, (True, False), True)))
+
+            if has["irange_key"]:
+                supported("irange_key", lambda c: list(c.irange_key(2, 4, (True, False), True)))
+
+        if info["order"] == "insertion":
+            for name, call in (("append", lambda c: c.append(9)), ("insert", lambda c: c.insert(0, 9)),
+                               ("reverse", lambda c: c.reverse()), ("sort", lambda c: c.sort())):
+                if has[name]:
+                    supported(name, call)
+    elif has["pop"]:
+        supported("pop_any", lambda c: c.pop())
+
+    if info["unique"] and from_iterable:
+        for name in ("union", "intersection", "difference", "symmetric_difference", "difference_update",
+                     "intersection_update", "symmetric_difference_update", "isdisjoint", "issubset", "issuperset"):
+            if has[name]:
+                supported(name, lambda c, name=name: getattr(c, name)([2, 9]))
+
+        for name, call in (("or_op", lambda c: c | cls([9])), ("and_op", lambda c: c & cls([2])),
+                           ("sub_op", lambda c: c - cls([2])), ("xor_op", lambda c: c ^ cls([2, 9]))):
+            supported(name, call)
+
+    info["ops"] = list(dict.fromkeys(ops))
+    sample = fresh(base)
+    info["hooks"] = probe_hooks(sample) if sample is not None else []
+    info["irange_names"] = range_names(cls, "irange")
+    info["irange_key_names"] = range_names(cls, "irange_key")
+    info["key_parameter"] = None
+    key_parameter = find_key_parameter(cls)
+
+    if key_parameter and info["order"] == "sorted" and from_iterable:
+        def by_mod(value):
+            return value % 3
+
+        ok, instance = attempt(cls, VALUES, **{key_parameter: by_mod})
+
+        if ok and attempt(lambda: [by_mod(v) for v in instance]) == (True, sorted(by_mod(v) for v in VALUES)):
+            info["key_parameter"] = key_parameter
+
+    info["knobs"] = find_knobs(cls)
+    return info if len(info["ops"]) >= 3 else None
+
+
+def probe_mapping_like(cls, empty_text, make_empty_instance, has):
+    info = {"kind": "mapping", "empty": empty_text}
+
+    if not (has["keys"] and has["__getitem__"] and has["__setitem__"]):
+        return None
+
+    ok, instance = attempt(cls, {1: 10, 2: 20})
+    info["from_iterable"] = bool(ok and attempt(lambda: {k: instance[k] for k in instance}) == (True, {1: 10, 2: 20}))
+    ok, instance = attempt(make_empty_instance)
+
+    if not ok:
+        return None
+
+    for value in VALUES:
+        if not works(instance.__setitem__, value, value * 10):
+            return None
+
+    ok, got = attempt(list, instance)
+
+    if not ok or sorted(got) != sorted(VALUES):
+        return None
+
+    info["order"] = "sorted" if got == sorted(VALUES) else "unordered"
+    ops = []
+
+    def supported(name, call):
+        target = make_empty_instance()
+
+        for value in (1, 2, 3, 4, 5):
+            target[value] = value * 10
+
+        if works(call, target):
+            ops.append(name)
+
+    supported("setitem", lambda c: c.__setitem__(7, 70))
+    supported("getitem", lambda c: c[2])
+    supported("contains", lambda c: 2 in c)
+
+    if has["__delitem__"]:
+        supported("delitem", lambda c: c.__delitem__(2))
+
+    for name, call in (("get", lambda c: c.get(2)), ("pop", lambda c: c.pop(2) and c.pop(9, -7)),
+                       ("popitem", lambda c: c.popitem()), ("setdefault", lambda c: c.setdefault(8, 80)),
+                       ("update", lambda c: c.update({8: 80})), ("clear", lambda c: c.clear()),
+                       ("copy", lambda c: c.copy())):
+        if has[name]:
+            supported(name, call)
+
+    if has["keys"] and has["values"] and has["items"]:
+        supported("views", lambda c: (list(c.keys()), list(c.values()), list(c.items())))
+
+    if info["order"] == "sorted":
+        signature = _signature(getattr(cls, "popitem", None)) if has["popitem"] else None
+
+        if signature is not None and "index" in signature.parameters:
+            supported("popitem_index", lambda c: c.popitem(1))
+
+        if has["peekitem"]:
+            supported("peekitem", lambda c: c.peekitem(1))
+
+        supported("view_positions", lambda c: (c.keys()[0], c.values()[0], c.items()[0], c.keys()[0:2]))
+
+        if has["bisect_left"] and has["bisect_right"]:
+            supported("bisect", lambda c: (c.bisect_left(2), c.bisect_right(2)))
+
+        if has["islice"]:
+            supported("islice", lambda c: list(c.islice(1, 4, True)))
+
+        if has["irange"]:
+            supported("irange", lambda c: list(c.irange(2, 4, (True, False), True)))
+
+    info["ops"] = ops
+    target = make_empty_instance()
+
+    for value in (1, 2, 3):
+        target[value] = value
+
+    info["hooks"] = probe_hooks(target)
+    info["irange_names"] = range_names(cls, "irange")
+    info["irange_key_names"] = None
+    info["key_parameter"] = None
+    info["knobs"] = find_knobs(cls)
+    info["unique"] = True
+    info["update_name"] = None
+    info["slice_steps"] = True
+    return info if len(ops) >= 3 else None
+
+
+def probe_class(cls):
+    """(description of how to test `cls`, "") or (None, reason)."""
+    text, make = make_empty(cls)
+
+    if make is None:
+        return None, "cannot make an empty instance without arguments"
+
+    has = probe_methods(cls)
+    is_mapping = has["keys"] and has["__getitem__"] and (has["items"] or has["get"])
+    info = (probe_mapping_like if is_mapping else probe_sequence_like)(cls, text, make, has)
+
+    if info is None:
+        return None, "does not behave like a standard list, set or mapping"
+
+    return info, ""
+
+
+# ------------------------------------------------------------------------------------------------ writing
+# The generated test file is assembled from small pieces so that every operation has its own checks (the
+# oracle judges checks one by one; a check that all operations share would be neutralised for all of them).
+
+HEADER = '''"""Randomized differential test of @@CLASS@@ against @@MODEL@@.
+
+Generated by tools/container_model after probing the class; the constants below say what was found. Every step
+applies one operation to the container and to the model; return values, exceptions, contents and order must agree.
+"""
+import bisect
+import random
+
+from @@MODULE@@ import @@CLASS@@ as CLS
+@@IMPORTS@@
+ORDER = @@ORDER@@          # what iterating yields: "sorted", "insertion" (list order) or "unordered"
+HOOKS = @@HOOKS@@          # no-argument consistency checks that the class offers
+KEY_PARAMETER = @@KEY_PARAMETER@@
+KNOBS = @@KNOBS@@          # structure-size constants of the class (turned down in the "tight" variants)
+UNIQUE = @@UNIQUE@@        # True: a value is stored once (a set); a mapping stores a key once
+UPDATE_NAME = @@UPDATE_NAME@@
+
+
+def ident(value):
+    return value
+
+
+def key_mod(value):
+    return value % 7
+
+
+def key_neg(value):
+    return -value
+
+
+KEYS = {None: ident, "mod": key_mod, "neg": key_neg}
+CONFIGS = {
+@@CONFIGS@@}
+FAMILIES = @@FAMILIES@@
+
+
+def attempt(function, *args):
+    """(True, result) or (False, exception), so that a test can compare what container and model do."""
+    try:
+        return True, function(*args)
+    except Exception as error:
+        return False, error
+
+
+def key_arguments(key_name):
+    return {} if key_name is None else {KEY_PARAMETER: KEYS[key_name]}
+
+
+def build(values, key_name=None):
+@@BUILD@@
+
+def pick_value(rnd, ref, high):
+    """A stored value (often), a neighbour of one, or a random one, so that lookups and removals hit and miss."""
+    if ref and rnd.random() < 0.75:
+        return rnd.choice(ref) + rnd.choice([0, 0, 0, 1, -1])
+
+    return rnd.randrange(-1, high + 1)
+
+
+def pick_key(rnd, ref, high):
+    """A stored key (often), a neighbour of one, or a random one."""
+    if ref and rnd.random() < 0.75:
+        return rnd.choice(sorted(ref)) + rnd.choice([0, 0, 0, 1, -1])
+
+    return rnd.randrange(-1, high + 1)
+
+
+def pick_index(rnd, n):
+    """An index at an edge of the container, one just beyond it, or a random one."""
+    edges = [0, 1, -1, -2, n - 1, n, n + 1, -n, -n - 1, -n + 1]
+    return rnd.choice(edges + [rnd.randrange(-n - 2, n + 3)])
+
+
+def pick_window(rnd, ref, value):
+    """(start, stop) for index(value, start, stop): often exactly at the positions where the value sits."""
+    n = len(ref)
+    first = ref.index(value) if value in ref else rnd.randrange(0, n + 1)
+    last = n - 1 - ref[::-1].index(value) if value in ref else first
+    edges = [first - 1, first, first + 1, last - 1, last, last + 1, first - n, last - n, last - n + 1, 0, n, -n, -1]
+    return (rnd.choice(edges + [rnd.randrange(-n - 2, n + 3)]),
+            rnd.choice(edges + [rnd.randrange(-n - 2, n + 3)]))
+
+
+def pick_slice(rnd, n):
+    start = rnd.choice([None, pick_index(rnd, n)])
+    stop = rnd.choice([None, pick_index(rnd, n)])
+    return slice(start, stop, rnd.choice(@@STEPS@@))
+
+
+def run_case(seed, large, ops, config):
+    """One seeded random sequence of operations; config is a name of CONFIGS."""
+    key_name, tight = CONFIGS[config]
+    saved = {}
+
+    if tight:
+        for name, owner in KNOBS.items():
+            saved[name] = getattr(owner, name)
+            setattr(owner, name, @@TIGHT@@)
+
+    try:
+        run_steps(random.Random(seed), large, ops, key_name)
+    finally:
+        for name, value in saved.items():
+            setattr(KNOBS[name], name, value)
+
+
+'''
+
+SEQUENCE_BUILD = '''    values = list(values)
+
+    if FROM_ITERABLE:
+        return CLS(values, **key_arguments(key_name))
+
+    container = CLS(**key_arguments(key_name))
+
+    for value in values:
+        @@ADD_CALL@@
+
+    return container
+'''
+
+MAPPING_BUILD = '''    pairs = dict(values)
+
+    if FROM_ITERABLE:
+        return CLS(dict(pairs))
+
+    container = @@EMPTY@@
+
+    for key, value in pairs.items():
+        container[key] = value
+
+    return container
+'''
+
+SEQUENCE_HEAD = '''def model_from(values):
+    """The model's contents for these values (a set drops repeated values)."""
+    if UNIQUE:
+        seen, kept = set(), []
+
+        for value in values:
+            if value not in seen:
+                seen.add(value)
+                kept.append(value)
+
+        return kept
+
+    return list(values)
+
+
+def run_steps(rnd, large, ops, key_name):
+    kf = KEYS[key_name]
+
+    if large:
+        n = rnd.randrange(1500, 3500)
+        high = 4 * n if UNIQUE else 60
+        steps = 40
+    else:
+        n = rnd.randrange(0, 40)
+        high = 3 * n + 4 if UNIQUE else n // 2 + 4
+        steps = 80
+
+    data = [rnd.randrange(high) for _ in range(n)]
+    c = build(data, key_name)
+    ref = model_from(data)
+    first = list(c)
+    assert sorted(first) == sorted(ref), "construction: the contents differ from the model"
+@@CONSTRUCTION@@
+    ref = first
+
+    for step in range(steps):
+        n = len(ref)
+        op = rnd.choice(ops)
+        value = pick_value(rnd, ref, high)
+
+'''
+
+CONSTRUCTION = {
+    "insertion": '    assert first == ref, "construction: the order differs from the model"',
+    "sorted": ('    assert [kf(v) for v in first] == sorted(kf(v) for v in first), '
+               '"construction: the values are not in key order"'),
+    "unordered": "",
+}
+
+SETTLE = {
+    "sorted": '''actual = list(c)
+assert sorted(actual) == sorted(ref), "@@OP@@: the contents differ from the model"
+assert [kf(v) for v in actual] == sorted(kf(v) for v in actual), "@@OP@@: the values are not in key order"
+ref = actual
+assert len(c) == len(ref), "@@OP@@: len() differs from the model"
+@@HOOK@@''',
+    "insertion": '''assert list(c) == ref, "@@OP@@: the contents differ from the model"
+assert len(c) == len(ref), "@@OP@@: len() differs from the model"
+@@HOOK@@''',
+    "unordered": '''actual = sorted(c)
+assert actual == sorted(ref), "@@OP@@: the contents differ from the model"
+ref = actual
+assert len(c) == len(ref), "@@OP@@: len() differs from the model"
+@@HOOK@@''',
+}
+
+HOOK_LINES = '''for hook in HOOKS:
+    ok, _ = attempt(getattr(c, hook))
+    assert ok, "@@OP@@: the consistency check " + hook + "() raised on a valid container"'''
+
+IN_RANGE = ("(lo is None or kf(v) > kf(lo) or (inc[0] and kf(v) == kf(lo))) "
+            "and (hi is None or kf(v) < kf(hi) or (inc[1] and kf(v) == kf(hi)))")
+IN_KEY_RANGE = ("(lo is None or kf(v) > lo or (inc[0] and kf(v) == lo)) "
+                "and (hi is None or kf(v) < hi or (inc[1] and kf(v) == hi))")
+
+OTHER = "other = [rnd.randrange(-1, high + 1) for _ in range(rnd.randrange(0, 12))]"
+
+SEQUENCE_OPS = {
+    "add": '''ok, _ = attempt(add_value, c, value)
+assert ok, "add raised"
+if not (UNIQUE and value in ref):
+    ref.append(value)''',
+    "update": '''extra = [rnd.randrange(-1, high + 1) for _ in range(rnd.randrange(0, 10))]
+ok, _ = attempt(getattr(c, UPDATE_NAME), extra)
+assert ok, "update raised"
+for item in extra:
+    if not (UNIQUE and item in ref):
+        ref.append(item)''',
+    "append": '''ok, _ = attempt(c.append, value)
+assert ok, "append raised"
+ref.append(value)''',
+    "insert": '''index = pick_index(rnd, n)
+ok, _ = attempt(c.insert, index, value)
+assert ok, "insert raised"
+ref.insert(index, value)''',
+    "setitem": '''index = pick_index(rnd, n)
+ok_c, _ = attempt(c.__setitem__, index, value)
+ok_r, _ = attempt(ref.__setitem__, index, value)
+assert ok_c == ok_r, "c[i] = v: container and list disagree about raising"''',
+    "reverse": '''c.reverse()
+ref.reverse()''',
+    "sort": '''c.sort()
+ref.sort()''',
+    "remove": '''ok_c, _ = attempt(c.remove, value)
+ok_r, _ = attempt(ref.remove, value)
+assert ok_c == ok_r, "remove(x): container and model disagree about raising"''',
+    "discard": '''ok, _ = attempt(c.discard, value)
+assert ok, "discard raised"
+if value in ref:
+    ref.remove(value)''',
+    "pop": '''index = pick_index(rnd, n)
+ok_c, got = attempt(c.pop, index)
+ok_r, want = attempt(ref.pop, index)
+assert ok_c == ok_r, "pop(i): container and list disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "pop(i) returned the wrong value"''',
+    "pop_last": '''ok_c, got = attempt(c.pop)
+ok_r, want = attempt(ref.pop)
+assert ok_c == ok_r, "pop(): container and list disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "pop() did not return the last value"''',
+    "pop_any": '''ok, got = attempt(c.pop)
+assert ok == (len(ref) > 0), "pop(): container and model disagree about raising"
+if ok:
+    assert got in ref, "pop() returned a value that was not stored"
+    ref.remove(got)''',
+    "delitem": '''index = pick_index(rnd, n)
+ok_c, _ = attempt(c.__delitem__, index)
+ok_r, _ = attempt(ref.__delitem__, index)
+assert ok_c == ok_r, "del c[i]: container and list disagree about raising"''',
+    "delslice": '''part = pick_slice(rnd, n)
+ok_c, _ = attempt(c.__delitem__, part)
+ok_r, _ = attempt(ref.__delitem__, part)
+assert ok_c == ok_r, "del c[a:b:s]: container and list disagree about raising"''',
+    "clear": '''if rnd.random() < 0.15:
+    c.clear()
+    ref.clear()''',
+    "getitem": '''index = pick_index(rnd, n)
+ok_c, got = attempt(c.__getitem__, index)
+ok_r, want = attempt(ref.__getitem__, index)
+assert ok_c == ok_r, "c[i]: container and list disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "c[i] returned the wrong value"''',
+    "slice": '''part = pick_slice(rnd, n)
+ok_c, got = attempt(c.__getitem__, part)
+ok_r, want = attempt(ref.__getitem__, part)
+assert ok_c == ok_r, "c[a:b:s]: container and list disagree about raising"
+if ok_c and ok_r:
+    assert list(got) == want, "c[a:b:s] returned the wrong values"''',
+    "contains": '''assert (value in c) == (value in ref), "membership test (x in c)"''',
+    "count": '''assert c.count(value) == ref.count(value), "count(x)"''',
+    "index": '''ok_c, got = attempt(c.index, value)
+ok_r, want = attempt(ref.index, value)
+assert ok_c == ok_r, "index(x): container and list disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "index(x) returned the wrong position"''',
+    "index_range": '''low, stop = pick_window(rnd, ref, value)
+ok_c, got = attempt(c.index, value, low, stop)
+ok_r, want = attempt(ref.index, value, low, stop)
+assert ok_c == ok_r, "index(x, a, b): container and list disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "index(x, a, b) returned the wrong position"''',
+    "bisect": '''keys = [kf(v) for v in ref]
+assert c.bisect_left(value) == bisect.bisect_left(keys, kf(value)), "bisect_left(x)"
+assert c.bisect_right(value) == bisect.bisect_right(keys, kf(value)), "bisect_right(x)"''',
+    "bisect_alias": '''keys = [kf(v) for v in ref]
+assert c.bisect(value) == bisect.bisect_right(keys, kf(value)), "bisect(x)"''',
+    "bisect_key": '''keys = [kf(v) for v in ref]
+assert c.bisect_key_left(kf(value)) == bisect.bisect_left(keys, kf(value)), "bisect_key_left(k)"
+assert c.bisect_key_right(kf(value)) == bisect.bisect_right(keys, kf(value)), "bisect_key_right(k)"''',
+    "islice": '''start = rnd.choice([None, pick_index(rnd, n)])
+stop = rnd.choice([None, pick_index(rnd, n)])
+rev = rnd.random() < 0.5
+want = ref[start:stop]
+if rev:
+    want = want[::-1]
+assert list(c.islice(start, stop, rev)) == want, "islice(start, stop, reverse)"''',
+    "irange": '''lo = rnd.choice([None, pick_value(rnd, ref, high)])
+hi = rnd.choice([None, pick_value(rnd, ref, high)])
+inc = (rnd.random() < 0.5, rnd.random() < 0.5)
+rev = rnd.random() < 0.5
+want = [v for v in ref if @@IN_RANGE@@]
+if rev:
+    want = want[::-1]
+assert list(c.irange(@@IRANGE_ARGS@@)) == want, "irange(minimum, maximum, inclusive, reverse)"''',
+    "irange_key": '''lo = rnd.choice([None, kf(pick_value(rnd, ref, high))])
+hi = rnd.choice([None, kf(pick_value(rnd, ref, high))])
+inc = (rnd.random() < 0.5, rnd.random() < 0.5)
+rev = rnd.random() < 0.5
+want = [v for v in ref if @@IN_KEY_RANGE@@]
+if rev:
+    want = want[::-1]
+assert list(c.irange_key(@@IRANGE_KEY_ARGS@@)) == want, "irange_key(min_key, max_key, inclusive, reverse)"''',
+    "reversed": '''got = list(reversed(c))
+assert (got if ORDER != "unordered" else sorted(got)) == (ref[::-1] if ORDER != "unordered" else sorted(ref)), "reversed(c)"''',
+    "copy": '''twin = c.copy()
+assert sorted(twin) == sorted(ref), "copy() has other contents"''',
+    "union": OTHER + '''
+ok, got = attempt(c.union, other)
+assert ok, "union raised"
+assert sorted(got) == sorted(set(ref) | set(other)), "union(other)"''',
+    "intersection": OTHER + '''
+ok, got = attempt(c.intersection, other)
+assert ok, "intersection raised"
+assert sorted(got) == sorted(set(ref) & set(other)), "intersection(other)"''',
+    "difference": OTHER + '''
+ok, got = attempt(c.difference, other)
+assert ok, "difference raised"
+assert sorted(got) == sorted(set(ref) - set(other)), "difference(other)"''',
+    "symmetric_difference": OTHER + '''
+ok, got = attempt(c.symmetric_difference, other)
+assert ok, "symmetric_difference raised"
+assert sorted(got) == sorted(set(ref) ^ set(other)), "symmetric_difference(other)"''',
+    "difference_update": OTHER + '''
+ok, _ = attempt(c.difference_update, other)
+assert ok, "difference_update raised"
+ref[:] = [v for v in ref if v not in set(other)]''',
+    "intersection_update": OTHER + '''
+ok, _ = attempt(c.intersection_update, other)
+assert ok, "intersection_update raised"
+ref[:] = [v for v in ref if v in set(other)]''',
+    "symmetric_difference_update": OTHER + '''
+ok, _ = attempt(c.symmetric_difference_update, other)
+assert ok, "symmetric_difference_update raised"
+ref[:] = sorted(set(ref) ^ set(other))''',
+    "or_op": OTHER + '''
+ok, got = attempt(lambda a, b: a | b, c, build(other, key_name))
+assert ok, "c | d raised"
+assert sorted(got) == sorted(set(ref) | set(other)), "c | d"''',
+    "and_op": OTHER + '''
+ok, got = attempt(lambda a, b: a & b, c, build(other, key_name))
+assert ok, "c & d raised"
+assert sorted(got) == sorted(set(ref) & set(other)), "c & d"''',
+    "sub_op": OTHER + '''
+ok, got = attempt(lambda a, b: a - b, c, build(other, key_name))
+assert ok, "c - d raised"
+assert sorted(got) == sorted(set(ref) - set(other)), "c - d"''',
+    "xor_op": OTHER + '''
+ok, got = attempt(lambda a, b: a ^ b, c, build(other, key_name))
+assert ok, "c ^ d raised"
+assert sorted(got) == sorted(set(ref) ^ set(other)), "c ^ d"''',
+    "isdisjoint": '''other = [rnd.randrange(-1, high + 1) for _ in range(rnd.randrange(0, 6))]
+ok, got = attempt(c.isdisjoint, other)
+assert ok, "isdisjoint raised"
+assert got == set(ref).isdisjoint(other), "isdisjoint(other)"''',
+    "issubset": '''other = [rnd.randrange(-1, high + 1) for _ in range(rnd.randrange(0, 6))]
+ok, got = attempt(c.issubset, other)
+assert ok, "issubset raised"
+assert got == set(ref).issubset(other), "issubset(other)"''',
+    "issuperset": '''other = [rnd.randrange(-1, high + 1) for _ in range(rnd.randrange(0, 6))]
+ok, got = attempt(c.issuperset, other)
+assert ok, "issuperset raised"
+assert got == set(ref).issuperset(other), "issuperset(other)"''',
+}
+
+MAPPING_HEAD = '''def run_steps(rnd, large, ops, key_name):
+    if large:
+        n = rnd.randrange(1500, 3000)
+        high = 4 * n
+        steps = 40
+    else:
+        n = rnd.randrange(0, 40)
+        high = 3 * n + 4
+        steps = 80
+
+    ref = {rnd.randrange(high): rnd.randrange(1000) for _ in range(n)}
+    c = build(ref)
+    assert {k: c[k] for k in c} == ref, "construction: the contents differ from the model"
+
+    for step in range(steps):
+        op = rnd.choice(ops)
+        key = pick_key(rnd, ref, high)
+        value = rnd.randrange(1000)
+        n = len(ref)
+
+'''
+
+MAPPING_SETTLE = '''assert {k: c[k] for k in c} == ref, "@@OP@@: the contents differ from the model"
+assert len(c) == len(ref), "@@OP@@: len() differs from the model"
+@@ORDER_LINE@@@@HOOK@@'''
+
+MAPPING_ORDER_LINE = '''assert list(c) == sorted(ref), "@@OP@@: the keys are not iterated in sorted order"
+'''
+
+MAPPING_OPS = {
+    "setitem": '''ok, _ = attempt(c.__setitem__, key, value)
+assert ok, "c[k] = v raised"
+ref[key] = value''',
+    "getitem": '''ok_c, got = attempt(c.__getitem__, key)
+ok_r, want = attempt(ref.__getitem__, key)
+assert ok_c == ok_r, "c[k]: container and dict disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "c[k] returned the wrong value"''',
+    "contains": '''assert (key in c) == (key in ref), "membership test (k in c)"''',
+    "get": '''assert c.get(key) == ref.get(key), "get(k)"
+assert c.get(key, -7) == ref.get(key, -7), "get(k, default)"''',
+    "delitem": '''ok_c, _ = attempt(c.__delitem__, key)
+ok_r, _ = attempt(ref.__delitem__, key)
+assert ok_c == ok_r, "del c[k]: container and dict disagree about raising"''',
+    "pop": '''ok_c, got = attempt(c.pop, key)
+ok_r, want = attempt(ref.pop, key)
+assert ok_c == ok_r, "pop(k): container and dict disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "pop(k) returned the wrong value"
+ok_c, got = attempt(c.pop, key, -7)
+ok_r, want = attempt(ref.pop, key, -7)
+assert ok_c == ok_r, "pop(k, default): container and dict disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "pop(k, default) returned the wrong value"''',
+    "popitem": '''ok, got = attempt(c.popitem)
+assert ok == (len(ref) > 0), "popitem: container and dict disagree about raising"
+if ok:
+    assert got[0] in ref and ref[got[0]] == got[1], "popitem returned an item that was not stored"
+    del ref[got[0]]''',
+    "setdefault": '''ok_c, got = attempt(c.setdefault, key, value)
+ok_r, want = attempt(ref.setdefault, key, value)
+assert ok_c == ok_r, "setdefault: container and dict disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "setdefault returned the wrong value"''',
+    "update": '''other = {rnd.randrange(-1, high + 1): rnd.randrange(1000) for _ in range(rnd.randrange(0, 8))}
+ok, _ = attempt(c.update, other)
+assert ok, "update raised"
+ref.update(other)''',
+    "clear": '''if rnd.random() < 0.15:
+    c.clear()
+    ref.clear()''',
+    "copy": '''twin = c.copy()
+assert {k: twin[k] for k in twin} == ref, "copy() has other contents"''',
+    "views": '''assert sorted(c.keys()) == sorted(ref.keys()), "keys()"
+assert sorted(c.values()) == sorted(ref.values()), "values()"
+assert sorted(c.items()) == sorted(ref.items()), "items()"''',
+    "popitem_index": '''index = pick_index(rnd, n)
+ok_c, got = attempt(c.popitem, index)
+ok_r, want = attempt(lambda: (sorted(ref)[index], ref[sorted(ref)[index]]))
+assert ok_c == ok_r, "popitem(i): container and model disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "popitem(i) returned the wrong item"
+    del ref[want[0]]''',
+    "peekitem": '''index = pick_index(rnd, n)
+ok_c, got = attempt(c.peekitem, index)
+ok_r, want = attempt(lambda: (sorted(ref)[index], ref[sorted(ref)[index]]))
+assert ok_c == ok_r, "peekitem(i): container and model disagree about raising"
+if ok_c and ok_r:
+    assert got == want, "peekitem(i) returned the wrong item"''',
+    "view_positions": '''index = pick_index(rnd, n)
+part = pick_slice(rnd, n)
+ordered = sorted(ref)
+for name, listing in (("keys", ordered), ("values", [ref[k] for k in ordered]),
+                      ("items", [(k, ref[k]) for k in ordered])):
+    view = getattr(c, name)()
+    ok_c, got = attempt(view.__getitem__, index)
+    ok_r, want = attempt(listing.__getitem__, index)
+    assert ok_c == ok_r, name + "()[i]: view and list disagree about raising"
+    if ok_c and ok_r:
+        assert got == want, name + "()[i] returned the wrong entry"
+    ok_c, got = attempt(view.__getitem__, part)
+    ok_r, want = attempt(listing.__getitem__, part)
+    assert ok_c == ok_r, name + "()[a:b:s]: view and list disagree about raising"
+    if ok_c and ok_r:
+        assert list(got) == want, name + "()[a:b:s] returned the wrong entries"''',
+    "bisect": '''ordered = sorted(ref)
+assert c.bisect_left(key) == bisect.bisect_left(ordered, key), "bisect_left(k)"
+assert c.bisect_right(key) == bisect.bisect_right(ordered, key), "bisect_right(k)"''',
+    "islice": '''start = rnd.choice([None, pick_index(rnd, n)])
+stop = rnd.choice([None, pick_index(rnd, n)])
+rev = rnd.random() < 0.5
+want = sorted(ref)[start:stop]
+if rev:
+    want = want[::-1]
+assert list(c.islice(start, stop, rev)) == want, "islice(start, stop, reverse)"''',
+    "irange": '''lo = rnd.choice([None, pick_key(rnd, ref, high)])
+hi = rnd.choice([None, pick_key(rnd, ref, high)])
+inc = (rnd.random() < 0.5, rnd.random() < 0.5)
+rev = rnd.random() < 0.5
+want = [v for v in sorted(ref) if (lo is None or v > lo or (inc[0] and v == lo))
+        and (hi is None or v < hi or (inc[1] and v == hi))]
+if rev:
+    want = want[::-1]
+assert list(c.irange(@@IRANGE_ARGS@@)) == want, "irange(minimum, maximum, inclusive, reverse)"''',
+}
+
+SEQUENCE_ADDERS = ("add", "append", "insert", "update")
+MAPPING_ADDERS = ("setitem", "update", "setdefault")
+
+
+def families(ops, adders):
+    """{family name: operations}: one family per operation (with an adder that varies the contents) and a mixed one.
+
+    A family that runs one operation in half of its steps checks it much harder than a mixed sequence does."""
+    present = [op for op in adders if op in ops]
+    result = {}
+
+    for op in ops:
+        helper = next((other for other in present if other != op), None)
+        result[op] = [op] + ([helper] if helper else [])
+
+    if len(ops) >= 3:
+        result["mixed"] = list(ops)
+
+    return result
+
+
+def indent(text, spaces):
+    pad = " " * spaces
+    return "\n".join(pad + line if line else line for line in text.splitlines())
+
+
+def range_call(names):
+    """The argument text of an irange call: keyword arguments named as the signature names them."""
+    parts = [f"{names['low']}=lo", f"{names['high']}=hi"]
+
+    if names["inclusive"]:
+        parts.append(f"{names['inclusive']}=inc")
+
+    if names["reverse"]:
+        parts.append(f"{names['reverse']}=rev")
+
+    return ", ".join(parts)
+
+
+def op_text(template, info):
+    """An operation's code with the placeholders of the range operations filled in."""
+    text = template
+    names = info.get("irange_names")
+    key_names = info.get("irange_key_names")
+
+    if names:
+        text = text.replace("@@IRANGE_ARGS@@", range_call(names))
+
+        if not names["inclusive"]:
+            text = text.replace("inc = (rnd.random() < 0.5, rnd.random() < 0.5)", "inc = (True, True)")
+
+        if not names["reverse"]:
+            text = text.replace("rev = rnd.random() < 0.5\nwant = [v for v in", "rev = False\nwant = [v for v in")
+
+    if key_names:
+        text = text.replace("@@IRANGE_KEY_ARGS@@", range_call(key_names))
+
+    return text.replace("@@IN_RANGE@@", IN_RANGE).replace("@@IN_KEY_RANGE@@", IN_KEY_RANGE)
+
+
+def step_chain(ops, templates, info, settle_for):
+    """The if/elif chain of run_steps: every branch is the operation, then its own checks."""
+    lines = []
+
+    for position, op in enumerate(ops):
+        template = templates.get(op)
+
+        if template is None:
+            continue
+
+        settle = settle_for(op).replace("@@HOOK@@", HOOK_LINES.replace("@@OP@@", op) if info["hooks"] else "")
+        body = op_text(template, info) + "\n" + settle.replace("@@OP@@", op).rstrip("\n")
+        lines.append(f"        {'if' if not lines else 'elif'} op == {op!r}:")
+        lines.append(indent(body, 12))
+
+    return "\n".join(lines) + "\n\n\n"
+
+
+def render(cls, info):
+    """(text of the test file, number of tests) for one probed class."""
+    sequence = info["kind"] == "sequence"
+    ops = [op for op in info["ops"] if op in (SEQUENCE_OPS if sequence else MAPPING_OPS)]
+
+    if sequence and info["order"] == "insertion" and info["unique"]:
+        ops = [op for op in ops if op != "symmetric_difference_update"]      # the order of new elements is not defined
+
+    family = families(ops, SEQUENCE_ADDERS if sequence else MAPPING_ADDERS)
+
+    if not family:
+        return None, 0
+
+    name = cls.__name__
+    imports, knobs = "", {}
+
+    for module_name, qualname, constant, _ in info.get("knobs", []):
+        alias = f"KNOB_OWNER_{len(knobs)}"
+        imports += f"from {module_name} import {qualname} as {alias}\n"
+        knobs[constant] = alias
+
+    knob_text = "{" + ", ".join(f"{constant!r}: {alias}" for constant, alias in knobs.items()) + "}"
+    configs = ['    "plain": (None, False),\n']
+
+    if knobs:
+        configs.append('    "tight": (None, True),\n')
+
+    if sequence and info.get("key_parameter"):
+        configs += ['    "keymod": ("mod", False),\n', '    "keyneg": ("neg", False),\n']
+
+        if knobs:
+            configs.append('    "keymod_tight": ("mod", True),\n')
+
+    if sequence:
+        model = "a plain list" if not info["unique"] else "a Python set"
+        build = SEQUENCE_BUILD.replace("@@ADD_CALL@@", add_call(info))
+        steps = "[None, 1, 2, 3, -1, -2]" if info.get("slice_steps") else "[None, 1]"
+    else:
+        model = "a Python dict"
+        build = MAPPING_BUILD.replace("@@EMPTY@@", info["empty"])
+        steps = "[None, 1, 2, -1]"
+
+    text = HEADER.replace("@@BUILD@@", build.replace("FROM_ITERABLE", repr(info["from_iterable"])))
+    text = text.replace("@@STEPS@@", steps).replace("@@IMPORTS@@", imports).replace("@@ORDER@@", repr(info["order"]))
+    text = text.replace("@@HOOKS@@", repr(info["hooks"])).replace("@@KEY_PARAMETER@@", repr(info.get("key_parameter")))
+    text = text.replace("@@KNOBS@@", knob_text).replace("@@UNIQUE@@", repr(info["unique"]))
+    text = text.replace("@@UPDATE_NAME@@", repr(info.get("update_name"))).replace("@@CONFIGS@@", "".join(configs))
+    text = text.replace("@@TIGHT@@", str(TIGHT_VALUE))
+    text = text.replace("@@FAMILIES@@", "{\n" + "".join(f"    {key!r}: {value!r},\n" for key, value in family.items()) + "}")
+    text = text.replace("@@CLASS@@", name).replace("@@MODULE@@", cls.__module__).replace("@@MODEL@@", model)
+
+    if sequence:
+        text += sequence_engine(info, ops)
+    else:
+        text += mapping_engine(info, ops)
+
+    tests = []
+
+    for config in [line.split('"')[1] for line in configs]:
+        for key in family:
+            if key == "mixed":
+                small, large = (4, 2) if config == "plain" else (2, 1)
+            else:
+                small, large = (2, 1) if config == "plain" else (1, 0)
+
+            variants = [(f"small_{seed}", seed, False) for seed in range(small)]
+            variants += [(f"large_{seed}", 100 + seed, True) for seed in range(large)]
+
+            for label, seed, big in variants:
+                tests.append(f"def test_{name.lower()}_{config}_{key}_{label}():\n"
+                             f"    run_case({seed}, {big}, FAMILIES[{key!r}], {config!r})\n")
+
+    return text + "\n\n".join(tests), len(tests)
+
+
+def add_call(info):
+    if info.get("add_name") == "insert":
+        return "container.insert(len(container), value)"
+
+    if info.get("add_name"):
+        return f"container.{info['add_name']}(value)"
+
+    return "raise NotImplementedError"
+
+
+def sequence_engine(info, ops):
+    """add_value, model_from and run_steps for a list / set / sorted-list like class."""
+    add_name = info.get("add_name")
+    text = "def add_value(container, value):\n"
+
+    if add_name == "insert":
+        text += "    container.insert(len(container), value)\n"
+    elif add_name:
+        text += f"    container.{add_name}(value)\n"
+    else:
+        text += "    raise NotImplementedError\n"
+
+    text += "\n\n"
+    head = SEQUENCE_HEAD.replace("@@CONSTRUCTION@@", CONSTRUCTION[info["order"]])
+    head = head.replace("\n\n    ref = first", "\n    ref = first") if not CONSTRUCTION[info["order"]] else head
+    text += head
+    text += step_chain(ops, SEQUENCE_OPS, info, lambda op: SETTLE[info["order"]])
+    return text
+
+
+def mapping_engine(info, ops):
+    text = MAPPING_HEAD
+    order_line = MAPPING_ORDER_LINE if info["order"] == "sorted" else ""
+
+    def settle(op):
+        return MAPPING_SETTLE.replace("@@ORDER_LINE@@", order_line)
+
+    text += step_chain(ops, MAPPING_OPS, info, settle)
+    return text
+
+
+def describe(cls, info):
+    flags = [info["kind"], info["order"]]
+
+    if info["kind"] == "sequence":
+        flags += ["unique" if info["unique"] else "duplicates", "indexed" if info["indexed"] else "no positions"]
+
+    if info.get("key_parameter"):
+        flags.append("key=")
+
+    if info.get("knobs"):
+        flags.append("size constants " + ",".join(k[2] for k in info["knobs"]))
+
+    return f"{cls.__module__}.{cls.__name__}: {', '.join(flags)}; ops: {' '.join(info['ops'])}" + (
+        f"; checks: {' '.join(info['hooks'])}" if info["hooks"] else "")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", default="tests_draft")
+    parser.add_argument("--max-tests", type=int, default=1500)
+    parser.add_argument("--package")
+    parser.add_argument("--classes", help="comma separated module:Class names")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--json", help="write what was found (classes, kinds, files) to this file")
+    args = parser.parse_args(argv)
+    root = Path.cwd()
+    sys.path.insert(0, str(root))
+    sys.dont_write_bytecode = True
+
+    if args.classes:
+        classes = []
+
+        for item in args.classes.split(","):
+            module_name, _, class_name = item.partition(":")
+            classes.append(getattr(importlib.import_module(module_name), class_name))
+    else:
+        package = args.package or find_package(root)
+
+        if not package:
+            print("container_model: no package found")
+            return 0
+
+        classes = candidate_classes(root, package)
+
+    if not classes:
+        print("container_model: no container-like class found")
+        return 0
+
+    found = []
+
+    started = time.time()
+
+    for cls in classes[:MAX_CLASSES * 3]:
+        if time.time() - started > TOTAL_SECONDS:
+            print("container_model: out of time, the remaining classes are not probed")
+            break
+
+        info, reason = probe_class(cls)
+
+        if info is None:
+            print(f"skipped {cls.__module__}.{cls.__name__}: {reason}")
+            continue
+
+        found.append((cls, info))
+        print(describe(cls, info))
+
+        if len(found) >= MAX_CLASSES:
+            break
+
+    if args.list or not found:
+        return 0
+
+    out = Path(args.out)
+    out.mkdir(exist_ok=True)
+    budget, written = args.max_tests, 0
+    report = []
+
+    for cls, info in found:
+        text, count = render(cls, info)
+
+        if text is None or budget <= 0:
+            continue
+
+        path = out / f"test_auto_{cls.__name__.lower()}.py"
+        path.write_text(text)
+        budget -= count
+        written += count
+        print(f"wrote {path} with {count} tests")
+        report.append({"module": cls.__module__, "name": cls.__name__, "kind": info["kind"], "order": info["order"],
+                       "ops": list(info["ops"]), "tests": count, "file": path.name})
+
+    print(f"container_model: {len(found)} class(es), {written} test(s)")
+
+    if args.json:
+        Path(args.json).write_text(json.dumps({"classes": report}))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

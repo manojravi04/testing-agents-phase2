@@ -1,0 +1,23 @@
+{
+  "run": "mutation-check",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 167,
+      "model_calls": 23,
+      "prompt_tokens": 370649,
+      "completion_tokens": 4193,
+      "total_tokens": 374842,
+      "token_limit": 400000,
+      "cost_usd": 0.037694,
+      "test_files": [
+        "test_cache_setitem.py"
+      ],
+      "workspace": "/var/folders/dv/lsn103wj1tv_p1y2jj0rkbs40000gn/T/ws-cachetools-pce_hr63/cachetools"
+    }
+  ],
+  "cost_usd": 0.037694,
+  "total_tokens": 374842
+}

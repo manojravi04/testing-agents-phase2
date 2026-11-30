@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""doc_defaults: does the code use the default values that the documentation states?
+
+Documentation often says "`index` defaults to -1" or shows a signature like `lru_cache(maxsize=128, typed=False)`.
+A one-token slip in a `def` line (a default of 127 instead of 128, `-0` instead of `-1`) is never noticed by tests
+that do not call the function without that argument. This tool finds the statements about defaults in docstrings,
+the README and docs/, compares them with the defaults written in the code (read from the source, nothing is
+executed) and writes one test for every disagreement:
+
+    def test_default_lru_cache_maxsize():
+        '''The documentation says maxsize defaults to 128.'''
+        from cachetools.func import lru_cache
+        assert lru_cache.__defaults__[0] == 128
+
+A disagreement can also mean that the documentation is out of date, so the tests are not guaranteed to be right:
+`oracle_check` decides which failures are real (a real bug is a one-token change away from the documented value).
+
+Usage (in the project folder):
+  doc_defaults [--out tests_new] [--max-tests 40]
+"""
+
+import argparse
+import ast
+import importlib.machinery
+import importlib.util
+import re
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DOC_SUFFIXES = {".rst", ".md", ".txt", ".markdown"}
+MAX_DOC_FILE_BYTES = 300_000
+
+DIRECTIVE = re.compile(
+    r"^(?P<indent>\s*)\.\.\s+(?:py:|python:)?(?:function|method|class|decorator|decoratormethod|classmethod|"
+    r"staticmethod|autofunction|autoclass|automethod|autodecorator|autoexception|exception)::\s*(?P<sig>.*)$"
+)
+SIGNATURE = re.compile(r"^\s*(?P<name>[A-Za-z_][\w.]*)\((?P<args>.*)\)\s*(?:->.*)?$")
+DEFAULT_PHRASE = re.compile(
+    r"\bdefault(?:s|ed)?\b[\s:=]*(?:(?:value|to|is|of|as)\b[\s:=]*)*[`'\"]*"
+    r"(?P<value>-?\d+(?:\.\d+)?|True|False|None)\b"
+)
+
+
+def load_mutants_tool():
+    """The sibling `mutants` tool (it knows how to find the package)."""
+    path = HERE / "mutants"
+    loader = importlib.machinery.SourceFileLoader("ta_mutants_tool", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def literal(node):
+    """The value of a literal expression, or a marker when it is not one."""
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return NotImplemented
+
+
+def same(a, b):
+    return type(a) is type(b) and a == b
+
+
+# ------------------------------------------------------------------------------------------ the code
+
+def parameters(function):
+    """{name: (accessor template, literal default)} for parameters whose default is a literal."""
+    args = function.args
+    positional = args.posonlyargs + args.args
+    offset = len(positional) - len(args.defaults)
+    found = {}
+    for index, node in enumerate(args.defaults):
+        value = literal(node)
+        if value is not NotImplemented:
+            found[positional[offset + index].arg] = ("{}.__defaults__[%d]" % index, value)
+    for arg, node in zip(args.kwonlyargs, args.kw_defaults):
+        if node is not None:
+            value = literal(node)
+            if value is not NotImplemented:
+                found[arg.arg] = ("{}.__kwdefaults__[%r]" % arg.arg, value)
+    return found
+
+
+def collect(package_dir, root):
+    """Plain public functions and methods: [{"access", "name", "cls", "module", "top", "params", "doc"}]."""
+    found = []
+    for path in sorted(package_dir.rglob("*.py")):
+        parts = list(path.relative_to(root.parent).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if not parts or any(p.startswith("test") or p in ("tests", "conftest") for p in parts):
+            continue
+        module = ".".join(parts)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+                if not node.decorator_list:
+                    found.append({"access": node.name, "name": node.name, "cls": "", "module": module, "top": node.name,
+                                  "params": parameters(node), "doc": ast.get_docstring(node) or "", "class_doc": ""})
+            elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                class_doc = ast.get_docstring(node) or ""
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or item.decorator_list:
+                        continue
+                    if item.name.startswith("_") and item.name != "__init__":
+                        continue
+                    found.append({"access": f"{node.name}.{item.name}", "name": item.name, "cls": node.name,
+                                  "module": module, "top": node.name, "params": parameters(item),
+                                  "doc": ast.get_docstring(item) or "",
+                                  "class_doc": class_doc if item.name == "__init__" else ""})
+    return [f for f in found if f["params"]]
+
+
+# -------------------------------------------------------------------------------------- the documents
+
+def prose_claims(text, names):
+    """[(parameter, value, sentence)] for phrases like 'index defaults to -1' or ':param int n: size (default 8)'."""
+    claims = []
+    for match in DEFAULT_PHRASE.finditer(text):
+        left = text[max(0, match.start() - 140):match.start()]
+        left = re.split(r"(?<=[.!?;])\s+|\n\s*\n", left)[-1]
+        best, position = None, -1
+        for name in names:
+            for hit in re.finditer(r"(?<![\w.])%s(?!\w)" % re.escape(name), left):
+                if hit.start() > position:
+                    best, position = name, hit.start()
+        if best is None:
+            continue
+        value = literal(ast.parse(match.group("value"), mode="eval").body)
+        if value is not NotImplemented:
+            claims.append((best, value, " ".join((left + match.group(0)).split())[-110:]))
+    return claims
+
+
+def signature_claims(text):
+    """[(function name, class prefix, {parameter: value}, signature)] from reStructuredText directives."""
+    lines = text.splitlines()
+    claims = []
+    for number, line in enumerate(lines):
+        match = DIRECTIVE.match(line)
+        if not match:
+            continue
+        signatures = [match.group("sig").strip()]
+        indent = len(match.group("indent"))
+        for follower in lines[number + 1:number + 12]:
+            if not follower.strip():
+                break
+            if len(follower) - len(follower.lstrip()) <= indent or not SIGNATURE.match(follower):
+                break
+            signatures.append(follower.strip())
+        for signature in signatures:
+            parsed = SIGNATURE.match(signature)
+            if not parsed:
+                continue
+            *prefix, name = parsed.group("name").split(".")
+            try:
+                function = ast.parse(f"def {name}({parsed.group('args')}): pass").body[0]
+            except SyntaxError:
+                continue
+            values = {arg: value for arg, (_, value) in parameters(function).items()}
+            if values:
+                claims.append((name, prefix[-1] if prefix else "", values, signature))
+    return claims
+
+
+def documents(root):
+    """(path, text) of the README, docs/ and other documentation files of the project."""
+    found = []
+    for path in sorted(root.rglob("*")):
+        parts = path.relative_to(root).parts
+        if (path.suffix.lower() in DOC_SUFFIXES and path.is_file() and not any(p.startswith(".") or p in
+                ("tests", "tests_new", "tests_draft", "node_modules", "build", "dist") for p in parts)
+                and path.stat().st_size <= MAX_DOC_FILE_BYTES):
+            found.append((path, path.read_text(encoding="utf-8", errors="replace")))
+    return found
+
+
+# ---------------------------------------------------------------------------------------------- tests
+
+def slug(text):
+    return re.sub(r"[^0-9A-Za-z_]+", "_", text).strip("_") or "x"
+
+
+def build(mismatches, limit):
+    """Source of the test file."""
+    out = ['"""Documented default values compared with the defaults in the code (generated by doc_defaults)."""']
+    used = {}
+    for function, param, claimed, actual, why in mismatches[:limit]:
+        template = function["params"][param][0]
+        base = f"test_default_{slug(function['access'])}_{slug(param)}"
+        used[base] = used.get(base, 0) + 1
+        name = base if used[base] == 1 else f"{base}_{used[base]}"
+        operator = "is" if claimed is None or isinstance(claimed, bool) else "=="
+        said = re.sub(r"[\\\"]", "'", why)
+        out += ["", "", f"def {name}():",
+                f'    """The documentation says: {said}"""',
+                f"    from {function['module']} import {function['top']}",
+                f"    assert {template.format(function['access'])} {operator} {claimed!r}"]
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", default="tests_new")
+    parser.add_argument("--max-tests", type=int, default=40)
+    args = parser.parse_args(argv)
+    tool = load_mutants_tool()
+    package = tool.find_package()
+    root = Path.cwd()
+    functions = collect(package, package)
+    by_name = {}
+    for function in functions:
+        by_name.setdefault(function["name"], []).append(function)
+        if function["name"] == "__init__":
+            by_name.setdefault(function["cls"], []).append(function)
+
+    claims = []          # (function, parameter, value, sentence)
+    for function in functions:
+        for text in (function["doc"], function["class_doc"]):
+            for param, value, sentence in prose_claims(text, list(function["params"])):
+                claims.append((function, param, value, sentence))
+    for _, text in documents(root) + [(None, p.read_text(encoding="utf-8", errors="replace"))
+                                       for p in sorted(package.rglob("*.py"))]:
+        for name, prefix, values, signature in signature_claims(text):
+            candidates = [f for f in by_name.get(name, []) if not prefix or f["cls"] == prefix or f["cls"] == name]
+            if not 1 <= len(candidates) <= 3:
+                continue
+            for function in candidates:
+                for param, value in values.items():
+                    if param in function["params"]:
+                        claims.append((function, param, value, signature))
+
+    mismatches, seen = [], set()
+    for function, param, claimed, why in claims:
+        actual = function["params"][param][1]
+        key = (function["access"], function["module"], param, repr(claimed))
+        if same(claimed, actual) or key in seen:
+            continue
+        seen.add(key)
+        mismatches.append((function, param, claimed, actual, why))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "test_defaults.py"
+    if mismatches:
+        target.write_text(build(mismatches, args.max_tests))
+    elif target.exists():
+        target.unlink()
+    print(f"doc_defaults: {len(claims)} statements about defaults, {len(mismatches)} disagree with the code"
+          + (f"; wrote {min(len(mismatches), args.max_tests)} tests to {target}" if mismatches else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

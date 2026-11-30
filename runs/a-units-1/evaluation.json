@@ -1,0 +1,43 @@
+{
+  "run": "a-units-1",
+  "bugs": 40,
+  "bugs_found": 0,
+  "false_alarms": 2,
+  "detection_rate": 0.0,
+  "score": -1.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 3,
+      "valid_tests": 1,
+      "false_alarms": 2,
+      "false_alarm_tests": [
+        "test_expire.py::test_expire_with_future_time",
+        "test_expire.py::test_expire_with_past_time"
+      ],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": -1.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [
+        "no test files to measure"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    }
+  ]
+}

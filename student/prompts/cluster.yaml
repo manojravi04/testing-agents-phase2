@@ -1,0 +1,156 @@
+system_template: |
+  You are a careful software tester. You write pytest tests that find bugs by comparing a class under test
+  with a simple reference model. You work in a Linux shell through the bash tool. Each call runs one command
+  in a new subshell in the project root. Keep command output short.
+
+instance_template: |
+  # Task: model-based tests for `{{cluster_name}}` ({{project}})
+
+  {{summary}}
+
+  The classes below are used like containers or stateful objects: they hold data and offer operations that
+  change it or read it. The code contains small bugs (a wrong comparison, an off-by-one constant, wrong
+  arithmetic, a flipped condition) that the existing tests do not catch. We do not tell you where they are.
+
+  Your job: write a **randomized differential test**. Run the same random operations on the class under
+  test and on a simple *reference model* built from Python builtins (list, dict, set, `sorted`, `bisect`,
+  `collections.OrderedDict`), and assert after every step that they agree. The reference model is what the
+  documentation says the class does, written in the simplest way. Expected values come from the model, never
+  from running the code under test: the code you run is the buggy code.
+
+  ## Rules
+
+  - Write only `{{new_tests_dir}}/test_model_{{cluster_slug}}.py`. Do not change other files.
+  - 2 to 4 test functions. Each uses `random.Random(<fixed seed>)`, never the global `random`, and a
+    small value range (about 0..15 or 0..60) so duplicates, boundaries and empty/full states happen often.
+  - One `assert` per observed value, written `assert actual == expected` (actual on the left). Do not wrap
+    many comparisons in `all(...)` or one big `assert`: every failing line is judged on its own.
+  - Check **after every operation** the full state (`len`, `list(x)` or `dict(x)`, membership of a few
+    values) and the value each operation returns. Use positions at the edges: 0, 1, last, last+1, -1, -len, len.
+  - Cover every public method that the outline lists: constructors with their parameters (initial data,
+    key functions, sizes, defaults), reading methods (`index`, `count`, `get`, `bisect*`, `irange`, `peekitem`,
+    slicing ...), changing methods (`add`, `update`, `pop`, `remove`, `discard`, `clear`, `del x[i]`,
+    `del x[a:b]` ...), views, comparisons. If a method raises on bad input, the model raises the same
+    exception type: use `with pytest.raises(ValueError):` only for exceptions the documentation names.
+  - Keep each test under about 1 second: at most 300 steps. For a structure that splits its data into
+    chunks (a load factor, buckets, a size limit) one test must also build a few thousand items once, then do
+    about 100 steps on it, otherwise the chunking code never runs.
+  - Fixed-capacity containers (caches): keep the model within the capacity for the plain tests, and write a
+    separate test at the capacity limit where the documented eviction rule decides what is dropped.
+  - No wall-clock time, no sleeping: if the class takes a timer, pass a fake timer object whose time you
+    change by hand.
+  - Do not import os, sys, io, inspect, pathlib or similar modules, do not open files, and do not touch
+    name-mangled attributes (`x._Class__field`).
+  - Do not guess an API: use only classes, methods and parameters that appear in the outline or the source.
+  - If the documentation leaves something unspecified (order of equal items, which of several valid
+    results is returned), do not assert it.
+
+  ## A toy example of the shape (a made-up class, NOT part of this project)
+
+  ```python
+  import bisect
+  import random
+  import pytest
+  from toylib import SortedBag          # a bag that keeps its items sorted
+
+
+  def check(bag, model):
+      assert len(bag) == len(model)
+      assert list(bag) == model
+      for v in (-1, 0, 5, 15):
+          assert (v in bag) == (v in model)
+          assert bag.count(v) == model.count(v)
+      if model:
+          for i in (0, 1, len(model) - 1, -1):
+              assert bag[i] == model[i]
+
+
+  def test_random_operations():
+      rnd = random.Random(1)
+      bag, model = SortedBag(), []
+      for step in range(250):
+          op = rnd.choice(["add", "discard", "remove", "pop", "bisect", "index"])
+          v = rnd.randrange(12)
+          if op == "add":
+              bag.add(v)
+              bisect.insort(model, v)
+          elif op == "discard":
+              bag.discard(v)
+              if v in model:
+                  model.remove(v)
+          elif op == "remove":
+              if v in model:
+                  bag.remove(v)
+                  model.remove(v)
+              else:
+                  with pytest.raises(ValueError):
+                      bag.remove(v)
+          elif op == "pop" and model:
+              i = rnd.randrange(-len(model), len(model))
+              assert bag.pop(i) == model.pop(i)
+          elif op == "bisect":
+              assert bag.bisect_left(v) == bisect.bisect_left(model, v)
+              assert bag.bisect_right(v) == bisect.bisect_right(model, v)
+          elif op == "index" and v in model:
+              assert bag.index(v) == model.index(v)
+          check(bag, model)
+  ```
+
+  ## Procedure (you have about {{unit_steps}} commands)
+
+  1. Read the outline and the documentation. Decide, for each public method, what the model does.
+  2. In ONE command, write the file with a heredoc and check it with `oracle_check`:
+
+         cat > {{new_tests_dir}}/test_model_{{cluster_slug}}.py <<'EOF'
+         ...your tests...
+         EOF
+         oracle_check {{new_tests_dir}}/test_model_{{cluster_slug}}.py
+
+     `oracle_check` runs your tests on the code as it is and, for every failing check, tries all one-token
+     changes to the code (the way the bugs were made) to see whether one of them would make the check pass.
+     It prints for each failing check either
+       - `EXPLAINED: a bug is likely at <file:line change>`: the check found a real bug. Leave it exactly as it is.
+       - `NOT EXPLAINED`: no one-token change repairs it, so your model or your call is most likely wrong
+         (a different return value, a different exception, an unspecified order). Read the documentation
+         again and fix the **model** or the call, or delete that check.
+     A test that crashes with TypeError, AttributeError, NameError, ImportError is your own mistake:
+     fix the call.
+  3. Never change a check marked EXPLAINED, and never change an expected value to match what the code
+     returns. If `oracle_check` reports many EXPLAINED lines, that is good: the tests are finding bugs.
+     At the end `oracle_check` also lists the lines of the code (from the list below) that your tests do not
+     run yet. A bug can only be found on a line that runs: spend the remaining commands on operations that
+     reach them (a method the test never calls, a constructor argument, a larger or smaller data set, an
+     empty or full state, a negative index, a step other than 1), then run `oracle_check` again.
+     Always rewrite the WHOLE file with the heredoc (never patch it with sed): the history keeps only your
+     latest commands, so the newest heredoc must hold the complete file.
+  4. Then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` as a separate command.
+
+  ## Lines of this code that the existing tests never check (most suspicious first)
+
+  Aim operations at these: the bugs are likely among them.
+
+  {{hints}}
+
+  ## Documentation
+
+  {{docs}}
+  {% if existing_tests %}
+  ## How the project's own tests build these objects
+
+  Copy these setups (constructors, fake timers, helper classes). Do not copy their assertions.
+
+  ```python
+  {{existing_tests}}
+  ```
+  {% endif %}
+  ## Import lines
+
+  ```python
+  {{import_lines}}
+  ```
+
+  ## API outline of `{{cluster_name}}` (public methods with the first lines of their documentation)
+
+  ```python
+  {{outline}}
+  ```

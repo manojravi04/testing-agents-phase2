@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""mutation_verify: find out which failing tests are explained by a one-token change.
+
+Usage: mutation_verify --tests PATH [PATH ...] [--only-file TEXT] [--near FILE:START-END]
+                       [--time SECONDS] [--workers N]
+
+Runs the given test files on the project as it is (a copy of it). The tests that FAIL are
+the interesting ones: either the code is wrong or the test is wrong. Then it tries the same
+small code changes as the `mutants` tool (comparison swaps, constants +-1, `is`/`is not`,
+`+=`/`-=`, and/or, removed `not`), one at a time, and re-runs only the failing tests.
+A failing test that PASSES after some single change is "explained": the code differs from
+what the test expects by exactly one token, which is the typical shape of a real bug, and
+the change shows where. A failing test that no single change repairs is probably a mistake
+in the test (bad setup, wrong arithmetic, unspecified behaviour).
+
+Prints JSON: passing, failing, explained (test -> changes that make it pass), unexplained,
+collection_errors, complete (false if the time budget ran out before every change was tried).
+It does not say which side is right: read the documentation before trusting a test.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(.+?)(?:\s+-\s+.*)?$")
+
+
+def load_mutants_module():
+    path = Path(__file__).resolve().parent / "mutants"
+    loader = importlib.machinery.SourceFileLoader("mutants_tool", str(path))
+    spec = importlib.util.spec_from_loader("mutants_tool", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def run_pytest(root: Path, targets: list[str], timeout: float) -> dict | None:
+    """{nodeid: PASSED/FAILED/ERROR} for the given test targets, or None on timeout."""
+    command = [sys.executable, "-m", "pytest", "-q", "--tb=no", "-rA", "-p", "no:cacheprovider", *targets]
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(root)}
+    import os
+    try:
+        done = subprocess.run(command, cwd=root, env=os.environ | env, capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    outcomes = {}
+    for line in done.stdout.splitlines():
+        match = RESULT.match(line.strip())
+        if match:
+            outcomes[match.group(2)] = match.group(1)
+    return outcomes
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--help", action="store_true")
+    parser.add_argument("--tests", nargs="+", default=[])
+    parser.add_argument("--only-file", default="")
+    parser.add_argument("--near", default="")
+    parser.add_argument("--time", type=float, default=80)
+    parser.add_argument("--workers", type=int, default=3)
+    args, _ = parser.parse_known_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    started = time.time()
+    if not args.tests:
+        print(json.dumps({"error": "no --tests given"}))
+        return 1
+
+    mutants_tool = load_mutants_module()
+    package = mutants_tool.find_package()
+    test_paths = [Path(t) for t in args.tests if Path(t).is_file()]
+    if not test_paths:
+        print(json.dumps({"error": "no test file found"}))
+        return 1
+
+    workers = max(1, args.workers)
+    tmp = Path(tempfile.mkdtemp(prefix="mverify-"))
+    try:
+        dirs = []
+        for n in range(workers):
+            root = tmp / f"w{n}"
+            root.mkdir()
+            shutil.copytree(package, root / package.name, ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "tests_new").mkdir()
+            for path in test_paths:
+                shutil.copy(path, root / "tests_new" / path.name)
+            dirs.append(root)
+        targets = [f"tests_new/{p.name}" for p in test_paths]
+
+        baseline = run_pytest(dirs[0], targets, 30)
+        if baseline is None:
+            print(json.dumps({"error": "tests timed out on the unchanged code"}))
+            return 1
+        collection_errors = sorted(k for k, v in baseline.items() if v == "ERROR" and "::" not in k)
+        passing = sorted(k for k, v in baseline.items() if v == "PASSED")
+        failing = sorted(k for k, v in baseline.items() if v in ("FAILED",) or (v == "ERROR" and "::" in k))
+        report = {"passing": passing, "failing": failing, "explained": {}, "unexplained": [],
+                  "collection_errors": collection_errors, "complete": True}
+        if not failing:
+            print(json.dumps(report))
+            return 0
+
+        mutants = mutants_tool.generate(package)
+        if args.only_file:
+            mutants = [m for m in mutants if args.only_file in m["file"]]
+        if args.near:
+            file_part, _, span = args.near.rpartition(":")
+            low, _, high = span.partition("-")
+            low, high = int(low), int(high)
+
+            def distance(m):
+                if file_part and file_part not in m["file"]:
+                    return 10**6
+                return 0 if low <= m["line"] <= high else min(abs(m["line"] - low), abs(m["line"] - high))
+            mutants.sort(key=distance)
+
+        free: "queue.Queue[Path]" = queue.Queue()
+        for root in dirs:
+            free.put(root)
+        deadline = started + args.time
+        explained: dict[str, list[dict]] = {}
+        tried = 0
+
+        def try_mutant(m):
+            nonlocal tried
+            if time.time() > deadline:
+                return False
+            root = free.get()
+            try:
+                path = root / m["file"]
+                original = path.read_text()
+                path.write_text(original[:m["start"]] + m["replacement"] + original[m["end"]:])
+                try:
+                    outcomes = run_pytest(root, failing, 15)
+                finally:
+                    path.write_text(original)
+                tried += 1
+                if outcomes:
+                    for test in failing:
+                        if outcomes.get(test) == "PASSED":
+                            explained.setdefault(test, []).append({
+                                "file": m["file"], "line": m["line"], "function": m["function"],
+                                "change": f'{m["original"]} -> {m["replacement"] or "(removed)"}',
+                                "code": m["code"]})
+                return True
+            finally:
+                free.put(root)
+
+        with ThreadPoolExecutor(workers) as pool:
+            done = list(pool.map(try_mutant, mutants))
+        report["complete"] = all(done)
+        report["mutants_tried"] = tried
+        report["explained"] = {test: changes[:4] for test, changes in explained.items()}
+        report["unexplained"] = [t for t in failing if t not in explained]
+        report["seconds"] = round(time.time() - started, 1)
+        print(json.dumps(report))
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

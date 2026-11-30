@@ -1,0 +1,53 @@
+{
+  "run": "v8-ct",
+  "bugs": 40,
+  "bugs_found": 8,
+  "false_alarms": 3,
+  "detection_rate": 0.2,
+  "score": 6.5,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 15,
+      "valid_tests": 12,
+      "false_alarms": 3,
+      "false_alarm_tests": [
+        "test_ttlcache___contains.py::TestTTLCacheContains::test_contains_with_larger_ttl",
+        "test_ttlcache___contains.py::TestTTLCacheContains::test_contains_with_smaller_ttl",
+        "test_ttlcache___contains.py::TestTTLCacheContains::test_item_present_at_exact_expiry"
+      ],
+      "bugs_found": 8,
+      "found": [
+        "func-61-577d5c5d",
+        "__init__-181-efd2101d",
+        "func-106-548ffabe",
+        "__init__-675-f0be1827",
+        "__init__-441-60f9fa4c",
+        "__init__-670-78a2b942",
+        "__init__-823-caf42b63",
+        "__init__-686-c06d53e8"
+      ],
+      "detection_rate": 0.4,
+      "score": 6.5
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [
+        "no test files to measure"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    }
+  ]
+}

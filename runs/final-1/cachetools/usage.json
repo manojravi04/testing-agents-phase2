@@ -1,0 +1,17 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 1713,
+  "model_calls": 34,
+  "prompt_tokens": 319733,
+  "completion_tokens": 73620,
+  "total_tokens": 393353,
+  "token_limit": 400000,
+  "cost_usd": 0.043016,
+  "test_files": [
+    "test_cached.py",
+    "test_tlrucache___contains__n1.py",
+    "test_tlrucache___delitem.py",
+    "test_tlrucache___getitem.py"
+  ]
+}

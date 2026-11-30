@@ -46,6 +46,12 @@ OP_SWAPS = {
     "<<": [">>"], ">>": ["<<"], "&": ["|"], "|": ["&"],
 }
 RISKY = {"*", "/", "//", "in", "not", "is"}
+# Changes that are never reported as "uncaught" but are tried when a test's failure is explained:
+# the opposite of each bug the course's bug injector can make (+ became *, * became //, // became %,
+# a `not` was dropped).
+REPAIR_SWAPS = {"+": ["*"], "*": ["//"], "//": ["%"], "+=": ["*="], "*=": ["//="], "//=": ["%="]}
+NOT_AFTER = {"and", "or", "return", "assert"}
+NEGATABLE = {"if", "elif", "while"}
 NAME_SWAPS = {"and": ["or"], "or": ["and"], "True": ["False"], "False": ["True"],
               "min": ["max"], "max": ["min"]}
 
@@ -68,12 +74,8 @@ def function_spans(tree: ast.AST) -> list[tuple[int, int, str]]:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = prefix + child.name
-                body_start = child.body[0].lineno if child.body else child.lineno
-                if (child.body and isinstance(child.body[0], ast.Expr)
-                        and isinstance(getattr(child.body[0], "value", None), ast.Constant)
-                        and len(child.body) > 1):
-                    body_start = child.body[1].lineno  # skip the docstring too
-                spans.append((body_start, child.end_lineno, name))
+                # The span starts at the `def` line: default arguments (`maxsize=128`) are code too.
+                spans.append((child.lineno, child.end_lineno, name))
                 visit(child, name + ".")
             elif isinstance(child, ast.ClassDef):
                 visit(child, prefix + child.name + ".")
@@ -92,8 +94,9 @@ def function_at(spans, line):
     return best[2] if best else ""
 
 
-def generate(package: Path) -> list[dict]:
-    """All mutants that still compile, inside functions."""
+def generate(package: Path, repair: bool = False) -> list[dict]:
+    """All mutants that still compile, inside functions. With repair=True also the opposite of
+    every bug the injector can make (used to explain a failing test, never to rank code)."""
     mutants = []
     for path in sorted(package.rglob("*.py")):
         text = path.read_text()
@@ -110,8 +113,11 @@ def generate(package: Path) -> list[dict]:
             tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
         except (tokenize.TokenError, IndentationError):
             continue
+        depth = 0
         for i, tok in enumerate(tokens):
             line, col = tok.start
+            if tok.type == tokenize.OP:
+                depth += tok.string in "([{" and 1 or tok.string in ")]}" and -1 or 0
             function = function_at(spans, line)
             if not function or tok.start[0] != tok.end[0]:
                 continue
@@ -120,11 +126,19 @@ def generate(package: Path) -> list[dict]:
             nxt = tokens[i + 1].string if i + 1 < len(tokens) else ""
             prev = tokens[i - 1].string if i > 0 else ""
             options = []
+            insert_not = False
             if tok.type == tokenize.OP and tok.string in OP_SWAPS:
                 options = [(start, end, r) for r in OP_SWAPS[tok.string]]
+                if repair and tok.string in REPAIR_SWAPS:
+                    options += [(start, end, r) for r in REPAIR_SWAPS[tok.string]]
             elif tok.type == tokenize.NAME:
                 s = tok.string
-                if s in NAME_SWAPS:
+                if s in NEGATABLE and nxt not in ("not", ":", "") and i + 1 < len(tokens) \
+                        and tokens[i + 1].start[0] == line:
+                    # Negate the condition that follows (the opposite of removing a `not`).
+                    at = offsets[line - 1] + tokens[i + 1].start[1]
+                    options = [(at, at, "not ")]
+                elif s in NAME_SWAPS:
                     options = [(start, end, r) for r in NAME_SWAPS[s]]
                 elif s == "is" and nxt == "not":
                     options = [(start, tokens[i + 1].end[1] + offsets[line - 1], "is")]
@@ -144,7 +158,24 @@ def generate(package: Path) -> list[dict]:
                 options = [(start, end, str(value + 1))]
                 if value > 0:
                     options.append((start, end, str(value - 1)))
-            risky = tok.string in RISKY
+            if repair and tok.type == tokenize.NAME and tok.string in NOT_AFTER and i + 1 < len(tokens):
+                following = tokens[i + 1]
+                rest = []
+                for later in tokens[i + 1:]:
+                    if later.type in (tokenize.NEWLINE, tokenize.NL) or later.start[0] != line:
+                        break
+                    rest.append(later.string)
+                condition_like = any(t in ("==", "!=", "<", "<=", ">", ">=", "in", "is", "and", "or") for t in rest)
+                begins = following.start[0] == line and (
+                    following.type in (tokenize.NUMBER, tokenize.STRING)
+                    or (following.type == tokenize.NAME and following.string not in (
+                        "not", "lambda", "if", "else", "for", "in", "and", "or", "is", "yield", "await"))
+                    or following.string in ("(", "["))
+                if begins and (tok.string in ("and", "or", "assert") or condition_like):
+                    at = offsets[line - 1] + following.start[1]
+                    options = options + [(at, at, "not ")]
+                    insert_not = True
+            risky = insert_not or tok.string in RISKY or tok.string in NEGATABLE
             for s, e, replacement in options:
                 if risky:
                     new = text[:s] + replacement + text[e:]
@@ -158,6 +189,165 @@ def generate(package: Path) -> list[dict]:
                                 "start": s, "end": e, "original": original, "replacement": replacement,
                                 "code": lines[line - 1].strip()[:90]})
     return mutants
+
+
+# ------------------------------------------------------------------------------------ plausibility
+
+class Plausibility:
+    """Is a one-token change something the surrounding code does elsewhere?
+
+    A bug is usually the odd one out: `if stop < 0` sits next to `if start < 0`, so a repair that turns
+    `stop < 0` into `stop < 1` is implausible, while one that turns `start < 1` into `start < 0` matches its
+    sibling. For the token a change edits we look at other lines of the package with the same shape (the
+    line's tokens with that slot blanked out, preferring lines whose previous line matches too) and count
+    how often the slot holds the buggy value and how often the repaired value. Returns a number in
+    [-3, 3]: positive when siblings agree with the repair, negative when they agree with the code as it is.
+    """
+
+    KEYWORDS = {"if", "elif", "while", "return", "and", "or", "not", "in", "is", "else", "for", "def", "class",
+                "lambda", "yield", "assert", "raise", "import", "from", "as", "with", "try", "except", "finally",
+                "pass", "break", "continue", "del", "global", "nonlocal", "None", "True", "False"}
+    OPS = {"<", "<=", ">", ">=", "==", "!=", "+", "-", "*", "/", "//", "%", "+=", "-=", "*=", "//=", "<<", ">>", "&", "|"}
+    NAMES = {"and", "or", "is", "in", "True", "False", "min", "max"}
+    NOT_AFTER = {"if", "elif", "while", "and", "or", "assert", "return"}
+    WEIGHT = {"ctx": 3, "strict": 2, "relaxed": 1}
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.lines = {}
+        self.index = {"ctx": {}, "strict": {}, "relaxed": {}}
+        for path, text in texts.items():
+            self.lines[path] = self._tokens(text)
+        for path, per_line in self.lines.items():
+            for number in sorted(per_line):
+                toks = per_line[number]
+                before = per_line.get(number - 1) or per_line.get(number - 2)
+                before_key = tuple(t[1] for t in before) if before else None
+                for slot, value in self._slots(toks):
+                    strict, relaxed = self._keys(toks, slot)
+                    where = (path, number)
+                    self.index["strict"].setdefault(strict, []).append((where, value))
+                    self.index["relaxed"].setdefault(relaxed, []).append((where, value))
+                    if before_key:
+                        self.index["ctx"].setdefault((before_key, strict), []).append((where, value))
+
+    @staticmethod
+    def _tokens(text):
+        import io
+        import tokenize
+        per_line = {}
+        skip = (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER)
+        try:
+            for t in tokenize.generate_tokens(io.StringIO(text).readline):
+                if t.type in skip or t.start[0] != t.end[0]:
+                    continue
+                shown = "S" if t.type == tokenize.STRING else t.string
+                per_line.setdefault(t.start[0], []).append((t.type, shown, t.start[1], t.end[1]))
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            pass
+        return per_line
+
+    def _relax(self, tok):
+        import tokenize
+        if tok[0] == tokenize.NAME and tok[1] not in self.KEYWORDS:
+            return "N"
+        if tok[0] == tokenize.NUMBER:
+            return "D"
+        return tok[1]
+
+    def _keys(self, toks, slot):
+        kind, j = slot
+        if kind == "t":
+            strict = tuple(x[1] if k != j else "<?>" for k, x in enumerate(toks))
+            relaxed = tuple(self._relax(x) if k != j else "<?>" for k, x in enumerate(toks))
+        else:
+            has_not = j + 1 < len(toks) and toks[j + 1][1] == "not"
+            rest = toks[:j + 1] + toks[j + 2:] if has_not else toks
+            strict = tuple(x[1] for x in rest[:j + 1]) + ("<NOT?>",) + tuple(x[1] for x in rest[j + 1:])
+            relaxed = tuple(self._relax(x) for x in rest[:j + 1]) + ("<NOT?>",) + tuple(self._relax(x) for x in rest[j + 1:])
+        return strict, relaxed
+
+    def _slots(self, toks):
+        import tokenize
+        found = []
+        for j, t in enumerate(toks):
+            kind, shown = t[0], t[1]
+            if (kind == tokenize.OP and shown in self.OPS) or (kind == tokenize.NAME and shown in self.NAMES) \
+                    or (kind == tokenize.NUMBER and shown.isdigit()):
+                found.append((("t", j), shown))
+            if kind == tokenize.NAME and shown in self.NOT_AFTER and j + 1 < len(toks):
+                found.append((("not", j), "not" if toks[j + 1][1] == "not" else ""))
+        return found
+
+    def _slot_of(self, m):
+        per_line = self.lines.get(m["file"], {})
+        toks = per_line.get(m["line"])
+        if not toks:
+            return None
+        text = self.texts[m["file"]]
+        col = m["start"] - (text.rfind("\n", 0, m["start"]) + 1)
+        old, new = m["original"], m["replacement"]
+        if old == "" and new.strip() == "not":
+            for j, t in enumerate(toks):
+                if t[3] <= col and j + 1 < len(toks) and toks[j + 1][2] >= col and t[1] in self.NOT_AFTER:
+                    return toks, ("not", j), "", "not"
+            return None
+        if old.strip() == "not" and new == "":
+            for j, t in enumerate(toks):
+                if t[1] == "not" and t[2] == col and j > 0 and toks[j - 1][1] in self.NOT_AFTER:
+                    return toks, ("not", j - 1), "not", ""
+            return None
+        if old:
+            for j, t in enumerate(toks):
+                if t[2] == col and t[1] == old.split()[0]:
+                    return toks, ("t", j), old, new
+        return None
+
+    def value(self, m):
+        """Plausibility of the change `m` (see the class doc); 0 when nothing is known."""
+        return self.detail(m)["value"]
+
+    def note(self, m):
+        """One sentence for a prompt, or '' when the siblings say nothing."""
+        d = self.detail(m)
+        if d["value"] == 0:
+            return ""
+        old = d["old"] or "(nothing)"
+        new = d["new"] or "(nothing)"
+        if d["value"] > 0:
+            return (f"odd one out: {d['have_new']} similar line(s) elsewhere have `{new}` in this place "
+                    f"(this line has `{old}`)")
+        return (f"{d['have_old']} similar line(s) elsewhere have `{old}` here too, so this line is "
+                f"probably as intended")
+
+    def detail(self, m):
+        cached = m.get("_plaus")
+        if cached is not None:
+            return cached
+        result = {"value": 0.0, "old": m["original"], "new": m["replacement"], "have_old": 0, "have_new": 0}
+        slot = self._slot_of(m)
+        if slot is not None:
+            toks, where, old, new = slot
+            strict, relaxed = self._keys(toks, where)
+            per_line = self.lines[m["file"]]
+            before = per_line.get(m["line"] - 1) or per_line.get(m["line"] - 2)
+            me = (m["file"], m["line"])
+
+            def counts(entries):
+                return (sum(1 for loc, v in entries if loc != me and v == old),
+                        sum(1 for loc, v in entries if loc != me and v == new))
+            levels = []
+            if before:
+                levels.append(("ctx", counts(self.index["ctx"].get((tuple(t[1] for t in before), strict), []))))
+            levels.append(("strict", counts(self.index["strict"].get(strict, []))))
+            levels.append(("relaxed", counts(self.index["relaxed"].get(relaxed, []))))
+            for name, (have_old, have_new) in levels:
+                if have_old + have_new:
+                    result = {"value": self.WEIGHT[name] * (have_new - have_old) / (have_new + have_old),
+                              "old": old, "new": new, "have_old": have_old, "have_new": have_new}
+                    break
+        m["_plaus"] = result
+        return result
 
 
 # --------------------------------------------------------------------- running
@@ -178,12 +368,13 @@ def run_tests_in_child(workdir: str, trace_package: str = "", trace_out: str = "
         if trace_package:
             args = args[1:]  # tracing can upset a test (e.g. object counts): run them all anyway
             covered = set()
-            root = os.path.realpath(os.path.join(workdir, trace_package)) + os.sep
+            real_workdir = os.path.realpath(workdir)  # macOS: /var/... is a symlink to /private/var/...
+            root = os.path.join(real_workdir, trace_package) + os.sep
 
             def record(filename, line):
                 real = os.path.realpath(filename)
                 if real.startswith(root):
-                    covered.add(f"{os.path.relpath(real, workdir)}:{line}")
+                    covered.add(f"{os.path.relpath(real, real_workdir)}:{line}")
 
             monitoring = getattr(sys, "monitoring", None)
             if monitoring:  # Python 3.12+: each line reported once, almost free
@@ -380,12 +571,21 @@ def report(mutants, results, args, seconds):
                     key=lambda kv: (-len({m["line"] for m in kv[1]["survived"]}),
                                     -len(kv[1]["survived"]), kv[0]))
     if args.json:
+        texts = {}
+        for m in mutants:
+            if m["file"] not in texts:
+                texts[m["file"]] = Path(m["file"]).read_text()
+        plausibility = Plausibility(texts)
         print(json.dumps({
             "mutants": len(mutants), "tested": len(tested), "killed": killed,
             "survived": len(survived), "not_run_by_tests": uncovered, "seconds": round(seconds, 1),
+            "killed_keys": [[m["file"], m["line"], f'{m["original"]} -> {m["replacement"] or "(removed)"}']
+                            for m in tested if results[m["id"]] == "killed"],
             "functions": [{"file": f, "function": fn, "tested": v["tested"],
                            "survived": [{"line": m["line"], "change": f'{m["original"]} -> {m["replacement"] or "(removed)"}',
-                                         "code": m["code"], "status": results[m["id"]]} for m in v["survived"][:5]]}
+                                         "code": m["code"], "status": results[m["id"]],
+                                         "plaus": round(plausibility.value(m), 2), "odd": plausibility.note(m)}
+                                        for m in v["survived"][:200]]}
                           for (f, fn), v in ranked[:args.top]]}, indent=1))
         return
     score = f"{killed / len(tested):.0%}" if tested else "n/a"

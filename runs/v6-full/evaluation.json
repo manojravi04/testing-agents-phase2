@@ -1,0 +1,53 @@
+{
+  "run": "v6-full",
+  "bugs": 40,
+  "bugs_found": 11,
+  "false_alarms": 1,
+  "detection_rate": 0.275,
+  "score": 10.5,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 7,
+      "valid_tests": 7,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 5,
+      "found": [
+        "__init__-574-2c9defcb",
+        "__init__-181-efd2101d",
+        "func-106-548ffabe",
+        "__init__-594-69b2d30b",
+        "__init__-546-1f452b90"
+      ],
+      "detection_rate": 0.25,
+      "score": 5.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 34,
+      "valid_tests": 33,
+      "false_alarms": 1,
+      "false_alarm_tests": [
+        "test_sortedkeylist_part2.py::TestRemoveWithMultipleSublists::test_remove_with_negate_key"
+      ],
+      "bugs_found": 6,
+      "found": [
+        "sortedlist-1422-e3c20c9c",
+        "sortedset-209-e1cd3889",
+        "sortedlist-1253-a2aae0c6",
+        "sortedset-400-0ae45178",
+        "sortedlist-379-f462d251",
+        "sortedlist-1187-1e9807de"
+      ],
+      "detection_rate": 0.3,
+      "score": 5.5
+    }
+  ]
+}

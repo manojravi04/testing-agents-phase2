@@ -1,0 +1,34 @@
+{
+  "run": "a-units-v5",
+  "bugs": 20,
+  "bugs_found": 3,
+  "false_alarms": 5,
+  "detection_rate": 0.15,
+  "score": 0.5,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 13,
+      "valid_tests": 8,
+      "false_alarms": 5,
+      "false_alarm_tests": [
+        "test_cached.py::TestCachedInfoDecorator::test_info_decorator_with_none_cache",
+        "test_cached.py::TestCachedNoneCache::test_none_cache_clear_resets_counters",
+        "test_cached.py::TestCachedNoneCache::test_none_cache_misses_increments_by_one",
+        "test_tlrucache.py::TestTLRUCache::test_lt_comparison",
+        "test_ttlcache.py::TestTTLCache::test_contains_exactly_at_expiration"
+      ],
+      "bugs_found": 3,
+      "found": [
+        "__init__-181-efd2101d",
+        "__init__-594-69b2d30b",
+        "__init__-686-c06d53e8"
+      ],
+      "detection_rate": 0.15,
+      "score": 0.5
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""call_forms: functions that can be called in two ways must behave the same both ways (metamorphic tests).
+
+Many APIs accept a short form and a long form of the same call. The best known case is a decorator that works with
+and without parentheses:
+
+    @lru_cache            # short form: the function itself is passed as the first argument
+    @lru_cache()          # long form: every parameter takes its default value
+
+The code tells the two forms apart with `callable(first_argument)` and then builds the same object twice, once with
+the defaults written in the `def` line and once with values written again in the body. A one-token slip in the
+second copy (128 in the `def` line, 127 in the body) is invisible to tests that use only one form. This tool finds
+every public function whose body checks `callable(<first parameter>)` and writes a test that runs both forms side
+by side on the same calls and compares everything observable: the results, which calls reached the wrapped
+function, and `cache_info()` / `cache_parameters()` when the wrapper has them. No model and no project knowledge
+is used; the expected value is the function's own other form (a metamorphic relation).
+
+Usage (in the project folder):
+  call_forms [--out tests_new] [--max-tests 30]
+"""
+
+import argparse
+import ast
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_mutants_tool():
+    """The sibling `mutants` tool (it knows how to find the package)."""
+    path = HERE / "mutants"
+    loader = importlib.machinery.SourceFileLoader("ta_mutants_tool", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def module_name(package_dir, path):
+    relative = path.relative_to(package_dir.parent).with_suffix("")
+    parts = list(relative.parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def two_form_functions(tree):
+    """[(name, calls needed)] of public top-level functions that branch on callable(first parameter)."""
+    found = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        positional = node.args.posonlyargs + node.args.args
+        if not positional or len(node.args.defaults) < len(positional):
+            continue                                  # every parameter needs a default for the long form `f()`
+        first = positional[0].arg
+        checks = any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "callable"
+                     and sub.args and isinstance(sub.args[0], ast.Name) and sub.args[0].id == first
+                     for sub in ast.walk(node))
+        if not checks:
+            continue
+        default = node.args.defaults[0]
+        size = default.value if isinstance(default, ast.Constant) and isinstance(default.value, int) \
+            and not isinstance(default.value, bool) and 0 < default.value <= 5000 else 100
+        found.append((node.name, size + 3))
+    return found
+
+
+HELPER = '''
+
+def _outcome(call, *args):
+    """What a call does: its result, or the type of the exception it raises."""
+    try:
+        return ("returned", call(*args))
+    except Exception as error:
+        return ("raised", type(error).__name__)
+    except SystemExit:
+        return ("raised", "SystemExit")
+'''
+
+TEMPLATE = '''
+
+def test_{name}_short_form_same_as_long_form():
+    """`{name}(function)` and `{name}()(function)` must behave the same (all parameters at their defaults)."""
+    seen_short, seen_long = [], []
+
+    def user_short(x):
+        seen_short.append(x)
+        return (x, x * 2)
+
+    def user_long(x):
+        seen_long.append(x)
+        return (x, x * 2)
+
+    short = {name}(user_short)
+    long = {name}()(user_long)
+    for i in range({calls}):
+        assert _outcome(short, i) == _outcome(long, i)
+    assert seen_short == seen_long
+    for attribute in ("cache_info", "cache_parameters"):
+        if hasattr(short, attribute) or hasattr(long, attribute):
+            assert _outcome(getattr(short, attribute)) == _outcome(getattr(long, attribute))
+'''
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", default="tests_new")
+    parser.add_argument("--max-tests", type=int, default=30)
+    args = parser.parse_args(argv)
+
+    package = load_mutants_tool().find_package()
+    by_module = {}
+    for path in sorted(package.rglob("*.py")):
+        if path.name in ("__main__.py", "conftest.py", "setup.py") or "test" in path.parts[-1]:
+            continue
+        try:
+            tree = ast.parse(path.read_text())
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue
+        functions = two_form_functions(tree)
+        if functions:
+            by_module[module_name(package, path)] = functions
+
+    total = sum(len(v) for v in by_module.values())
+    if not total:
+        print("call_forms: no function with a short and a long call form")
+        return
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for module, functions in by_module.items():
+        functions = functions[:max(0, args.max_tests - written)]
+        if not functions:
+            break
+        names = ", ".join(name for name, _ in functions)
+        text = f'"""Short and long call forms must agree (written by call_forms)."""\n\nfrom {module} import {names}\n' + HELPER
+        text += "".join(TEMPLATE.format(name=name, calls=calls) for name, calls in functions)
+        target = out / f"test_forms_{module.replace('.', '_')}.py"
+        target.write_text(text)
+        written += len(functions)
+        print(f"call_forms: wrote {len(functions)} test(s) to {target}")
+    print(f"call_forms: {written} test(s) for functions with two call forms")
+
+
+if __name__ == "__main__":
+    main()

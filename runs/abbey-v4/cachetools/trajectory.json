@@ -1,0 +1,317 @@
+{
+ "focused_loop": [
+  {
+   "function": "cached",
+   "written": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "_TimedCache._Timer",
+   "skipped": "no source"
+  },
+  {
+   "function": "cachedmethod",
+   "written": true,
+   "repaired": true,
+   "tests": 6,
+   "failing": 1
+  },
+  {
+   "function": "Cache.__setitem__",
+   "written": true,
+   "tests": 11,
+   "failing": 3
+  },
+  {
+   "function": "TLRUCache.expire",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 9
+  },
+  {
+   "function": "TTLCache.expire",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "fifo_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "lfu_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 2
+  },
+  {
+   "function": "lru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 7
+  },
+  {
+   "function": "mru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 15,
+   "failing": 10
+  },
+  {
+   "function": "rr_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 2
+  },
+  {
+   "function": "ttl_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "LFUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 6
+  },
+  {
+   "function": "TLRUCache.__delitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 2
+  },
+  {
+   "function": "TLRUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "TLRUCache.__setitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 8
+  },
+  {
+   "function": "TTLCache.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 11,
+   "failing": 4
+  },
+  {
+   "function": "TLRUCache.__iter__",
+   "written": true,
+   "tests": 9,
+   "failing": 4
+  },
+  {
+   "function": "LFUCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "TLRUCache.__contains__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5
+  },
+  {
+   "function": "TTLCache.__contains__",
+   "written": true,
+   "tests": 7,
+   "failing": 5
+  },
+  {
+   "function": "TTLCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 0
+  },
+  {
+   "function": "TLRUCache._Item",
+   "skipped": "no source"
+  },
+  {
+   "function": "LFUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "TTLCache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "_DefaultSize.__setitem__",
+   "written": false
+  },
+  {
+   "function": "Cache.__init__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "Cache.pop",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "typedkey",
+   "written": true,
+   "tests": 13,
+   "failing": 0
+  },
+  {
+   "function": "Cache.getsizeof",
+   "written": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "_DefaultSize.__getitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 7,
+   "failing": 1
+  },
+  {
+   "function": "_DefaultSize.pop",
+   "written": false
+  },
+  {
+   "function": "Cache.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "Cache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "Cache.__repr__",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "Cache.get",
+   "written": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "Cache.setdefault",
+   "written": true,
+   "tests": 9,
+   "failing": 1
+  },
+  {
+   "function": "FIFOCache.popitem",
+   "written": true,
+   "tests": 7,
+   "failing": 0
+  },
+  {
+   "function": "LRUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "LRUCache.popitem",
+   "written": true,
+   "tests": 7,
+   "failing": 1
+  },
+  {
+   "function": "MRUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "MRUCache.__update",
+   "written": true,
+   "tests": 8,
+   "failing": 1
+  },
+  {
+   "function": "MRUCache.popitem",
+   "written": true,
+   "tests": 7,
+   "failing": 3
+  },
+  {
+   "function": "RRCache.popitem",
+   "written": true,
+   "tests": 9,
+   "failing": 0
+  },
+  {
+   "function": "TLRUCache.popitem",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 2
+  },
+  {
+   "function": "TTLCache.__setitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 1
+  },
+  {
+   "function": "TTLCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 4
+  },
+  {
+   "function": "_cache.decorator",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3
+  },
+  {
+   "function": "_HashedTuple.__hash__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 0
+  },
+  {
+   "function": "hashkey",
+   "written": true,
+   "repaired": true,
+   "tests": 0,
+   "failing": 0
+  }
+ ]
+}

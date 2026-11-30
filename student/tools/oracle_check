@@ -1,0 +1,1876 @@
+#!/usr/bin/env python3
+"""oracle_check: does a failing test point at a real bug, or is the test wrong?
+
+The code we test contains small injected bugs (a flipped comparison, an off-by-one constant, a
+swapped operator). A test that fails on that code is either right (it found a bug) or wrong (its
+expectation is mistaken: on the correct code it would fail too, a false alarm). This tool decides
+which, without knowing where the bugs are:
+
+  * An injected bug is a one-token edit, so the correct code is ONE token edit away from the code
+    we have. If a single change makes a failing check pass, and the project's own tests still pass
+    with that change, the check most likely found a real bug at that change. A check no single
+    change can repair is most likely a wrong expectation.
+  * Checks are judged one at a time ("soft assertions": a failed assert is recorded and the test
+    carries on), so a broad randomized test that runs into several bugs is explained bug by bug
+    instead of being rejected as a whole.
+  * Order of work: find the first failing check; try the changes on the lines that ran so far, most
+    promising first; keep the change that lets the test run furthest without failing; apply it;
+    repeat. Failures that no change repairs are marked and ignored from then on.
+
+Usage (run it in the project folder, after writing tests into a test file):
+  oracle_check FILE...  [--time SECONDS] [--only TEST]    explain every failing check, change nothing
+  oracle_check emit FILE... [--time S] [--out DIR]        rewrite the files: keep only tests that find a bug,
+                                                          neutralise unexplained checks, drop duplicates, verify
+  oracle_check cover FILE... [--json OUT]                 list the package lines these tests run
+
+If the file .oracle_targets.json (a list of {"file", "line", "code"}) exists, `check` also lists which of those lines
+the tests do not run yet. Files that the grader would reject (they import os/sys/inspect..., use open/eval...) are
+reported and, in `emit`, left out.
+"""
+
+import argparse
+import ast
+import builtins
+import importlib.machinery
+import importlib.util
+import json
+import marshal
+import operator
+import os
+import random
+import re
+import reprlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TESTS_DIR = "tests_new"
+KILL_FILE = Path(".oracle_kill.json")
+TEST_TIMEOUT = 8            # seconds per test in a child (the evaluator allows 10)
+SLOW_TEST_SECONDS = 4.0     # tests slower than this on the repaired code are dropped
+MAX_ROUNDS = 14             # repairs tried per test
+MAX_CANDIDATES = 1500       # changes tried per round
+STRONG_GAIN = 60            # a change after which a test runs this many more checks is convincing
+FIXER_CHECKS = 4            # fixing changes tried against the project's own tests, best first
+SCORE_POOL = 3              # fixing changes of one failing check that are compared by how well they explain ALL tests
+EXTRA_SCAN = 120            # more changes tried (same likely code) once a fixing change is found
+GIVE_UP_AFTER, BIG_FILE = 6, 30   # a file of at least BIG_FILE tests whose first GIVE_UP_AFTER failing tests in a row cannot be explained is not judged further
+SCORE_SHARE = 0.3           # share of the analysis time that may go into comparing changes on the whole suite
+POINTS_FIXED, POINTS_BETTER, POINTS_BROKEN, POINTS_WORSE = 10, 3, -30, -3   # per test a change repairs / helps / breaks / hurts
+TARGETS_FILE = Path(".oracle_targets.json")   # optional: lines the caller wants the tests to reach
+
+# The grader rejects a whole test file that imports or uses any of these (it must not read the code under test).
+FORBIDDEN_MODULES = {"inspect", "os", "io", "pathlib", "importlib", "linecache", "dis", "subprocess", "shutil", "glob",
+                     "marshal", "ast", "tokenize", "pkgutil", "runpy", "sys", "gc", "ctypes", "mmap"}
+FORBIDDEN_NAMES = {"open", "exec", "eval", "compile", "globals", "vars", "__import__", "breakpoint"}
+FORBIDDEN_ATTRS = {"__code__", "__file__", "__globals__", "__loader__", "__spec__", "__path__", "modules", "getsource",
+                   "getsourcelines", "read_text", "read_bytes", "co_code", "f_code"}
+
+
+def unsafe_reason(source):
+    """Why the grader would throw away this whole test file, or '' if it looks fine."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        return f"syntax error: {error}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            names = {(node.module or "").split(".")[0]}
+        else:
+            names = set()
+        hit = names & FORBIDDEN_MODULES
+        if hit:
+            return f"imports {sorted(hit)[0]}"
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
+            return f"uses {node.id}"
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
+            return f"uses .{node.attr}"
+    return ""
+
+
+def strip_unused_forbidden_imports(source):
+    """Delete `import os`-style lines whose name the file never uses (a leftover that would get the file rejected)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    lines = source.splitlines(keepends=True)
+    edits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.ImportFrom):
+            top = (node.module or "").split(".")[0]
+            if top not in FORBIDDEN_MODULES or node.level:
+                continue
+            keep = [a for a in node.names if (a.asname or a.name) in used]
+            head = f"from {node.module} import "
+        else:
+            keep = [a for a in node.names
+                    if a.name.split(".")[0] not in FORBIDDEN_MODULES or (a.asname or a.name.split(".")[0]) in used]
+            head = "import "
+        if len(keep) == len(node.names):
+            continue
+        indent = lines[node.lineno - 1][:len(lines[node.lineno - 1]) - len(lines[node.lineno - 1].lstrip())]
+        text = indent + (head + ", ".join(a.name + (f" as {a.asname}" if a.asname else "") for a in keep) if keep
+                         else "pass") + "\n"
+        edits.append((node.lineno, node.end_lineno, text))
+    for first, last, text in sorted(edits, reverse=True):
+        lines[first - 1:last] = [text]
+    return "".join(lines)
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")  # plugins only slow every child down
+import pytest  # noqa: E402  (loaded once; every forked child reuses it)
+
+
+# --------------------------------------------------------------------------------------- mutants
+
+def load_mutants_tool():
+    """The `mutants` tool, imported as a module (it lives next to this file)."""
+    for path in (HERE / "tools" / "mutants", HERE / "mutants"):
+        if path.is_file():
+            loader = importlib.machinery.SourceFileLoader("ta_mutants_tool", str(path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+    raise SystemExit("ta_oracle: tools/mutants not found next to ta_oracle.py")
+
+
+def apply_to_text(text, mutants):
+    """Apply non-overlapping mutants (offsets refer to `text`)."""
+    taken = []
+    for m in sorted(mutants, key=lambda m: (m["start"], m["end"]), reverse=True):
+        if any(m["start"] < e and s < m["end"] or m["start"] == s == m["end"] for s, e in taken):
+            continue
+        text = text[:m["start"]] + m["replacement"] + text[m["end"]:]
+        taken.append((m["start"], m["end"]))
+    return text
+
+
+def describe(m):
+    before = f'`{m["original"]}`' if m["original"] else "(add)"
+    after = f'`{m["replacement"].strip()}`' if m["replacement"] else "(delete)"
+    return f'{m["file"]}:{m["line"]}  {before} -> {after}   | {m["code"]}'
+
+
+def change_rank(m):
+    """Between changes with the same effect prefer the plain one (an operator swap over an added `not`)."""
+    return (1 if m["original"] == "" else 0, abs(len(m["replacement"]) - len(m["original"])))
+
+
+
+# ------------------------------------------------------------------------------ implausible repairs
+
+_NOOP = [re.compile(x) for x in (
+    r"[+\-]=\s*0(?![\w.])",              # x += 0, x -= 0
+    r"(?:\*|//)=\s*1(?![\w.])",          # x *= 1, x //= 1
+    r"(?<![\w.])-\s*0(?![\w.])",         # -0
+    r"[\w)\]]\s*[+\-]\s*0(?![\w.])",    # a + 0, a - 0
+    r"[\w)\]]\s*(?:\*|//)\s*1(?![\w.])", # a * 1, a // 1
+    r"(?:<<|>>)\s*0(?![\w.])",           # a << 0
+)]
+_LESS, _MORE = {"<", "<="}, {">", ">="}
+
+
+def _noops(line):
+    line = line.split("#", 1)[0]
+    return sum(len(rx.findall(line)) for rx in _NOOP)
+
+
+def implausible_repair(m, new_line):
+    """True when undoing a bug with this change would leave code that people do not write.
+
+    A repair is the inverse of a bug, so the repaired line is what the author wrote. Authors do not write no-op
+    arithmetic (`x -= 0`, `n * 1`, `-0`) and do not implement `__lt__` with `>`. When a change only "repairs" a test by
+    producing such code, the test's expectation is far more likely wrong than the code."""
+    old_line = m.get("code") or ""
+    if _noops(new_line) > _noops(old_line):
+        return True
+    name = (m.get("function") or "").split(".")[-1]
+    new = (m.get("replacement") or "").strip()
+    if name in ("__lt__", "__le__") and new in _MORE:
+        return True
+    if name in ("__gt__", "__ge__") and new in _LESS:
+        return True
+    return False
+
+
+def _moving_clocks(tree):
+    """Names of classes whose no-argument __call__ changes the object: a clock that moves each time it is read."""
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef) and item.name == "__call__" and len(item.args.args) == 1 \
+                    and not item.args.vararg:
+                for sub in ast.walk(item):
+                    targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target] \
+                        if isinstance(sub, (ast.AugAssign, ast.AnnAssign)) else []
+                    if any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self"
+                           for t in targets):
+                        names.add(node.name)
+    return names
+
+
+def pokes_internals(source, key):
+    """True when the test assigns private attributes (`obj._x = ...`) of objects other than its own `self`.
+
+    Such a test builds states the public API never produces, so it can fail on correct code."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    parts = key.split("::")
+    nodes = tree.body
+    target = None
+    for part in parts:
+        target = next((n for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                       and n.name == part), None)
+        if target is None:
+            return False
+        nodes = getattr(target, "body", [])
+    clocks = _moving_clocks(tree)
+    if clocks and any(isinstance(n, ast.Name) and n.id in clocks for n in ast.walk(target)):
+        return True        # results depend on how often the code reads the clock, an implementation detail
+    for node in ast.walk(target):
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" \
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+            attr = node.args[1].value
+            if attr.startswith("_") and not attr.startswith("__"):
+                return True
+        for t in targets:
+            for sub in ast.walk(t):
+                if isinstance(sub, ast.Attribute) and sub.attr.startswith("_") and not sub.attr.startswith("__"):
+                    base = sub.value
+                    if not (isinstance(base, ast.Name) and base.id in ("self", "cls")):
+                        return True
+    return False
+
+# ------------------------------------------------------------------------------ instrumentation
+
+_CMP_NAMES = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
+              ast.In: "in", ast.NotIn: "not in", ast.Is: "is", ast.IsNot: "is not"}
+_SETUP_NAMES = {"setup_module", "teardown_module", "setup_function", "teardown_function", "setup", "teardown"}
+
+
+def _thunk(expr):
+    args = ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[])
+    return ast.copy_location(ast.Lambda(args=args, body=expr), expr)
+
+
+class _Softener(ast.NodeTransformer):
+    """Every `assert` becomes a call that records the outcome and carries on."""
+
+    def __init__(self, source):
+        self.source = source
+        self.sites = {}
+
+    def visit_Assert(self, node):
+        sid = len(self.sites)
+        text = (ast.get_source_segment(self.source, node) or "assert ...").strip()
+        self.sites[sid] = {"line": node.lineno, "end": node.end_lineno, "col": node.col_offset,
+                           "end_col": node.end_col_offset, "text": " ".join(text.split())[:200]}
+        test = node.test
+        plain = not any(isinstance(n, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) for n in ast.walk(test))
+        if plain and isinstance(test, ast.Compare) and len(test.ops) == 1 and type(test.ops[0]) in _CMP_NAMES:
+            call = ast.Call(func=ast.Name(id="_ta_cmp", ctx=ast.Load()),
+                            args=[ast.Constant(sid), _thunk(test.left), ast.Constant(_CMP_NAMES[type(test.ops[0])]),
+                                  _thunk(test.comparators[0])], keywords=[])
+        else:
+            call = ast.Call(func=ast.Name(id="_ta_assert", ctx=ast.Load()),
+                            args=[ast.Constant(sid), _thunk(test)], keywords=[])
+        new = ast.Expr(value=call)
+        ast.copy_location(new, node)
+        ast.fix_missing_locations(new)
+        return new
+
+
+def soften(source):
+    """(transformed AST, {site id: info}); raises SyntaxError for a broken file."""
+    tree = ast.parse(source)
+    softener = _Softener(source)
+    tree = softener.visit(tree)
+    ast.fix_missing_locations(tree)
+    return tree, softener.sites
+
+
+def simple_tests(source):
+    """Names of tests that can run without pytest: top-level, no arguments, no decorators."""
+    tree = ast.parse(source)
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in _SETUP_NAMES:
+                return set()
+            for dec in node.decorator_list:
+                if "fixture" in ast.dump(dec):
+                    return set()
+            a = node.args
+            if (isinstance(node, ast.FunctionDef) and node.name.startswith("test") and not node.decorator_list
+                    and not (a.args or a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg)):
+                names.add(node.name)
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+            return set()
+    return names
+
+
+def names_in_check(text):
+    """Method and function names a failing check talks about (to try the likely code first)."""
+    names = set()
+    try:
+        tree = ast.parse(text.strip())
+    except SyntaxError:
+        return names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                names.add(node.func.attr)
+            elif isinstance(node.func, ast.Name):
+                names.add(node.func.id)
+                if node.func.id in ("list", "iter", "sorted", "tuple", "set", "reversed", "dict", "sum", "max", "min"):
+                    names.update({"__iter__", "__reversed__", "__getitem__"})
+                if node.func.id == "len":
+                    names.add("__len__")
+                if node.func.id in ("repr", "str"):
+                    names.update({"__repr__", "__str__"})
+        elif isinstance(node, ast.Subscript):
+            names.update({"__getitem__", "__setitem__"})
+        elif isinstance(node, ast.Compare):
+            for op in node.ops:
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    names.add("__contains__")
+                if isinstance(op, (ast.Eq, ast.NotEq)):
+                    names.add("__eq__")
+        elif isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+            names.add("__iter__")
+        elif isinstance(node, ast.BinOp):
+            names.update({"__add__", "__mul__", "__sub__", "__and__", "__or__"})
+    return names
+
+
+# ------------------------------------------------------------------------------ source rewriting
+
+def test_key(nodeid):
+    """'tests_new/t.py::TestA::test_x[1-2]' -> 'TestA::test_x' (the part after the file, without parameters)."""
+    parts = nodeid.split("::")[1:]
+    if parts:
+        parts[-1] = parts[-1].split("[")[0]
+    return "::".join(parts)
+
+
+def neutralise(source, sites, ids):
+    """Replace the assert statements `ids` with `pass` (the sites come from soften(source))."""
+    if not ids:
+        return source
+    lines = source.encode("utf-8").split(b"\n")
+    for sid in sorted(ids, key=lambda i: (sites[i]["line"], sites[i]["col"]), reverse=True):
+        site = sites[sid]
+        first, last = site["line"] - 1, site["end"] - 1
+        head, tail = lines[first][:site["col"]], lines[last][site["end_col"]:]
+        lines[first:last + 1] = [head + b"pass" + tail]
+    new = b"\n".join(lines).decode("utf-8")
+    ast.parse(new)
+    return new
+
+
+def prune_source(source, keep):
+    """Delete the tests whose key is not in `keep`. Returns (new source, number of tests kept).
+
+    A class left without any test or other member is deleted too, so the file stays valid Python."""
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    cut, kept = [], 0
+
+    def is_test(node):
+        return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+
+    def span(node):
+        first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        return first, node.end_lineno
+
+    for node in tree.body:
+        if is_test(node):
+            if node.name in keep:
+                kept += 1
+            else:
+                cut.append(span(node))
+        elif isinstance(node, ast.ClassDef):
+            members = [m for m in node.body if is_test(m)]
+            others = [m for m in node.body if not is_test(m) and not (
+                isinstance(m, ast.Expr) and isinstance(getattr(m, "value", None), ast.Constant))]
+            alive = [m for m in members if f"{node.name}::{m.name}" in keep]
+            kept += len(alive)
+            if not alive and not others:
+                cut.append(span(node))
+            else:
+                cut.extend(span(m) for m in members if f"{node.name}::{m.name}" not in keep)
+    for first, last in sorted(cut, reverse=True):
+        del lines[first - 1:last]
+    new = "".join(lines)
+    ast.parse(new)
+    return new, kept
+
+
+# -------------------------------------------------------------------------------------- runtime
+
+_short = reprlib.Repr()
+_short.maxlist = _short.maxtuple = _short.maxset = _short.maxdict = 8
+_short.maxstring = _short.maxother = _short.maxlong = 70
+_OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt,
+        ">=": operator.ge, "in": lambda a, b: a in b, "not in": lambda a, b: a not in b,
+        "is": operator.is_, "is not": operator.is_not}
+
+
+class _State:
+    """What the running child knows. One instance per process."""
+
+    def __init__(self):
+        self.nodeid = None
+        self.idx = 0
+        self.reset_job({})
+
+    def reset_job(self, job):
+        self.root_parent = ""
+        self.mode = job.get("mode", "full")
+        self.ignore = {int(s) for s in job.get("ignore", [])}
+        self.cov_on = bool(job.get("cov"))
+        self.results = {}
+        self.collect_errors = []
+        self._covered = set()
+        self.window = set()          # package functions called since the last passing check
+        self.fail_window = None      # the same set, frozen at the first failing check
+        self.start = time.time()
+        self.fails = []
+        self.nfail = 0
+        self.first = None
+
+    def begin(self, nodeid):
+        self.nodeid = nodeid
+        self.idx = 0
+        self.fails = []
+        self.nfail = 0
+        self.first = None
+        self.start = time.time()
+        self._covered = set()
+        self.window = set()
+        self.fail_window = None
+
+    def entry(self, outcome):
+        """The result record of the test that is running now."""
+        item = {"outcome": outcome, "n": self.idx, "nfail": self.nfail, "f": self.first, "fails": self.fails,
+                "secs": round(time.time() - self.start, 3)}
+        if self.cov_on:
+            parent = self.root_parent
+            item["cov"] = sorted(f"{os.path.relpath(p, parent)}:{line}" for p, line in self._covered)
+            window = self.fail_window if self.fail_window is not None else self.window
+            item["window"] = sorted(f"{os.path.relpath(p, parent)}:{line}" for p, line in window)
+        return item
+
+
+STATE = _State()
+_EXIT_HOOK = {"fn": None}
+
+
+def _record_failure(sid, err, a=None, b=None, op=None):
+    st = STATE
+    k = st.idx - 1
+    if sid in st.ignore:
+        st.window.clear()
+        return
+    st.nfail += 1
+    if st.first is None:
+        st.first = float(k)
+        st.fail_window = set(st.window)
+    if len(st.fails) < 12:
+        item = {"k": k, "sid": sid}
+        if err:
+            item["err"] = err
+        if op:
+            item.update({"a": a, "b": b, "op": op})
+        st.fails.append(item)
+    if st.mode == "first":
+        _EXIT_HOOK["fn"]()
+
+
+def _ta_assert(sid, thunk):
+    STATE.idx += 1
+    try:
+        if thunk():
+            STATE.window.clear()
+            return
+        err = ""
+    except TimeoutError:
+        raise
+    except Exception as error:  # the expression itself failed: a failure, like a plain assert
+        err = f"{type(error).__name__}: {error}"[:200]
+    _record_failure(sid, err)
+
+
+def _ta_cmp(sid, left, op, right):
+    STATE.idx += 1
+    try:
+        a = left()
+        b = right()
+        if _OPS[op](a, b):
+            STATE.window.clear()
+            return
+    except TimeoutError:
+        raise
+    except Exception as error:
+        _record_failure(sid, f"{type(error).__name__}: {error}"[:200])
+        return
+    try:
+        sa, sb = _short.repr(a), _short.repr(b)
+    except Exception:
+        sa = sb = "?"
+    _record_failure(sid, "", sa, sb, op)
+
+
+class _Coverage:
+    """Lines of the package that ran since the last restart (sys.monitoring, else sys.settrace)."""
+
+    def __init__(self, root):
+        self.root = root
+        self.real = {}
+        self.monitoring = getattr(sys, "monitoring", None)
+
+    def record(self, filename, line):
+        path = self.real.get(filename)
+        if path is None:
+            path = self.real[filename] = os.path.realpath(filename)
+        if path.startswith(self.root):
+            STATE._covered.add((path, line))
+
+    def start(self):
+        mon = self.monitoring
+        if mon:
+            tool = mon.COVERAGE_ID
+            mon.use_tool_id(tool, "ta_oracle")
+
+            def on_line(code, line):
+                self.record(code.co_filename, line)
+                return mon.DISABLE
+
+            def on_start(code, offset):
+                path = self.real.get(code.co_filename)
+                if path is None:
+                    path = self.real[code.co_filename] = os.path.realpath(code.co_filename)
+                if path.startswith(self.root):
+                    STATE.window.add((path, code.co_firstlineno))
+            mon.register_callback(tool, mon.events.LINE, on_line)
+            mon.register_callback(tool, mon.events.PY_START, on_start)
+            mon.set_events(tool, mon.events.LINE | mon.events.PY_START)
+        else:
+            def tracer(frame, event, arg):
+                if not os.path.realpath(frame.f_code.co_filename).startswith(self.root):
+                    return None
+                STATE.window.add((os.path.realpath(frame.f_code.co_filename), frame.f_code.co_firstlineno))
+
+                def local(f, e, a):
+                    if e == "line":
+                        self.record(f.f_code.co_filename, f.f_lineno)
+                    return local
+                return local
+            sys.settrace(tracer)
+
+    def restart(self):
+        if self.monitoring:
+            self.monitoring.restart_events()
+
+    def stop(self):
+        if not self.monitoring:
+            sys.settrace(None)
+
+
+def _hard_info(frames, tests_dir, root, parent, typename, message):
+    """frames: [(path, line)] outermost first."""
+    line = inner = None
+    for path, lineno in frames:
+        real = os.path.realpath(path)
+        if real.startswith(tests_dir):
+            line = lineno
+        elif real.startswith(root):
+            inner = f"{os.path.relpath(real, parent)}:{lineno}"
+    return {"type": typename, "msg": message[:240], "line": line, "inner": inner}
+
+
+class _Plugin:
+    """pytest plugin used in the forked children: per-check outcomes, coverage, hard failures."""
+
+    def __init__(self, job, tests_dir, root, cover):
+        self.job = job
+        self.tests_dir = tests_dir
+        self.root = root
+        self.parent = os.path.dirname(root.rstrip(os.sep))
+        self.limit = float(job.get("test_timeout", TEST_TIMEOUT))
+        self.order_seed = job.get("seed")
+        self.cover = cover
+
+    def pytest_collection_modifyitems(self, session, config, items):
+        if self.order_seed is not None:
+            random.Random(int(self.order_seed)).shuffle(items)
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            STATE.collect_errors.append({"node": report.nodeid, "error": str(report.longrepr)[-600:]})
+
+    def pytest_runtest_setup(self, item):
+        STATE.begin(item.nodeid)
+        if self.cover:
+            self.cover.restart()
+        signal.signal(signal.SIGALRM, self._timeout)
+        signal.setitimer(signal.ITIMER_REAL, self.limit)
+
+    def _timeout(self, signum, frame):
+        raise TimeoutError(f"test took longer than {self.limit:g} seconds")
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        report = outcome.get_result()
+        if call.when == "call" or (call.when == "setup" and report.failed):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            entry = STATE.entry(report.outcome)
+            if report.failed and call.excinfo is not None:
+                frames = [(str(tb.path), tb.lineno + 1) for tb in call.excinfo.traceback]
+                entry["hard"] = _hard_info(frames, self.tests_dir, self.root, self.parent,
+                                           call.excinfo.typename, str(call.excinfo.value))
+                hard_pos = STATE.idx - 0.5
+                if entry["f"] is None or hard_pos < entry["f"]:
+                    entry["f"] = hard_pos
+            STATE.results[item.nodeid] = entry
+
+    def pytest_runtest_logfinish(self, nodeid, location):
+        if STATE.mode == "first":
+            _EXIT_HOOK["fn"]()
+
+
+def write_results(path):
+    payload = {"tests": STATE.results, "collect_errors": STATE.collect_errors}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump(payload, handle)
+    os.replace(tmp, path)
+
+
+def _run_direct(job, out_path, tests_dir, root, cover):
+    """One simple test function, run without pytest (much cheaper to start)."""
+    spec = job["direct"]
+    nodeid = job["nodeids"][0]
+    parent = os.path.dirname(root.rstrip(os.sep))
+    limit = float(job.get("test_timeout", TEST_TIMEOUT))
+    STATE.begin(nodeid)
+    if cover:
+        cover.restart()
+
+    def timeout(signum, frame):
+        raise TimeoutError(f"test took longer than {limit:g} seconds")
+    signal.signal(signal.SIGALRM, timeout)
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    outcome, hard = "passed", None
+    try:
+        with open(spec["blob"], "rb") as handle:
+            code = marshal.loads(handle.read())
+        namespace = {"__name__": "ta_direct", "__file__": spec["loader"]}
+        exec(code, namespace)
+        namespace[spec["name"]]()
+    except BaseException as error:  # noqa: BLE001 - a test may end in any way
+        if type(error).__name__ == "Skipped":
+            outcome = "skipped"
+        else:
+            outcome = "failed"
+            frames = [(f.filename, f.lineno) for f in traceback.extract_tb(error.__traceback__)]
+            hard = _hard_info(frames, tests_dir, root, parent, type(error).__name__, str(error))
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    entry = STATE.entry(outcome)
+    if hard:
+        entry["hard"] = hard
+        hard_pos = STATE.idx - 0.5
+        if entry["f"] is None or hard_pos < entry["f"]:
+            entry["f"] = hard_pos
+    STATE.results[nodeid] = entry
+    write_results(out_path)
+
+
+def _child_main(workdir, job, out_path, existing=False):
+    """Runs in a forked child: execute the tests of one variant, write the result, exit."""
+    code = 99
+    try:
+        os.chdir(workdir)
+        sys.path.insert(0, workdir)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        real_work = os.path.realpath(workdir)
+        if existing:
+            os._exit(int(pytest.main(["-x", "-q", "-p", "no:cacheprovider", "tests"])))
+        builtins._ta_assert = _ta_assert
+        builtins._ta_cmp = _ta_cmp
+        STATE.reset_job(job)
+        root = os.path.join(real_work, job["package"]) + os.sep
+        tests_dir = os.path.join(real_work, TESTS_DIR) + os.sep
+        STATE.root_parent = os.path.dirname(root.rstrip(os.sep))
+        cover = _Coverage(root) if STATE.cov_on else None
+        if cover:
+            cover.start()
+
+        def finish():
+            if cover:
+                cover.stop()
+            if STATE.nodeid is not None and STATE.nodeid not in STATE.results:
+                STATE.results[STATE.nodeid] = STATE.entry("failed")
+            write_results(out_path)
+            os._exit(0)
+        _EXIT_HOOK["fn"] = finish
+        if job.get("direct"):
+            _run_direct(job, out_path, tests_dir, root, cover)
+        else:
+            plugin = _Plugin(job, tests_dir, root, cover)
+            args = ["-q", "-p", "no:cacheprovider", "--assert=plain", "-c", os.devnull, "--rootdir", real_work,
+                    "-p", "no:warnings"] + list(job["nodeids"])
+            pytest.main(args, plugins=[plugin])
+            write_results(out_path)
+        code = 0
+    except BaseException:  # noqa: BLE001
+        code = 99
+    finally:
+        os._exit(code)
+
+
+# ----------------------------------------------------------------------------------- the engine
+
+_LOADER_TEMPLATE = '''"""instrumented copy of {name} (generated by ta_oracle)"""
+import marshal as _m
+exec(_m.loads(bytes.fromhex("{blob}")), globals())
+'''
+
+
+class Engine:
+    def __init__(self, root=".", workers=None, log=None, tests_dir=TESTS_DIR):
+        self.root = Path(root).resolve()
+        os.chdir(self.root)
+        self.log = log or (lambda *a: None)
+        self.tests_dir = tests_dir
+        self.tool = load_mutants_tool()
+        self.package = self.tool.find_package()
+        self.workers = workers or max(1, min(4, os.cpu_count() or 1))
+        self.orig = {str(p): p.read_text() for p in sorted(self.package.rglob("*.py"))}
+        self.mutants = self.tool.generate(self.package, repair=True)
+        self.by_line = {}
+        for m in self.mutants:
+            self.by_line.setdefault((m["file"], m["line"]), []).append(m)
+        self.by_id = {m["id"]: m for m in self.mutants}
+        self.spans = {}
+        self.decorated = {}
+        for file, text in self.orig.items():
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+            self.spans[file] = self.tool.function_spans(tree)
+            self._decorators(tree, file, "")
+        cache = {}
+        if Path(".mutants_cache.json").exists():
+            try:
+                cache = json.loads(Path(".mutants_cache.json").read_text())
+            except ValueError:
+                cache = {}
+        self.known = dict(cache.get("results", {}))
+        try:
+            self.known.update(json.loads(KILL_FILE.read_text()))
+        except (OSError, ValueError):
+            pass
+        self.baseline = float(cache.get("baseline_seconds", 2.0))
+        self.tmp = Path(tempfile.mkdtemp(prefix="ta-"))
+        self.dirs = []
+        for n in range(self.workers):
+            d = self.tmp / f"w{n}"
+            d.mkdir()
+            shutil.copytree(self.package, d / self.package.name, ignore=shutil.ignore_patterns("__pycache__"))
+            if Path("tests").is_dir():
+                shutil.copytree("tests", d / "tests", ignore=shutil.ignore_patterns("__pycache__"))
+            self.dirs.append(d)
+        self.sites, self.simple, self.broken, self.ignore = {}, {}, {}, {}
+        self.deadline = None
+        self.runs = 0
+        self._plaus = None
+        self.applied = []                      # changes assumed fixed (hypothesised correct code)
+        self._suite_cache = {}                 # ids of the applied changes -> {test id: failing checks}
+        self.score_spent, self.score_limit = 0.0, 0.0
+
+    def _decorators(self, node, file, prefix):
+        """First decorator line -> function name (a code object of a decorated function starts there)."""
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = prefix + child.name
+                if child.decorator_list:
+                    self.decorated[(file, child.decorator_list[0].lineno)] = name
+                self._decorators(child, file, name + ".")
+            elif isinstance(child, ast.ClassDef):
+                self._decorators(child, file, prefix + child.name + ".")
+            else:
+                self._decorators(child, file, prefix)
+
+    def window_functions(self, entry):
+        """(file, function name) pairs the package called just before the first failing check."""
+        found = set()
+        for key in entry.get("window", ()):
+            file, _, line = key.rpartition(":")
+            line = int(line)
+            name = self.decorated.get((file, line)) or self.tool.function_at(self.spans.get(file, []), line)
+            if name:
+                found.add((file, name))
+        return found
+
+    def pv(self, m):
+        """Plausibility of a change (how much the sibling lines agree with it)."""
+        if self._plaus is None:
+            self._plaus = self.tool.Plausibility(self.orig)
+        return self._plaus.value(m)
+
+    @staticmethod
+    def mut_info(m):
+        return {"id": m["id"], "file": m["file"], "line": m["line"], "function": m["function"],
+                "original": m["original"], "replacement": m["replacement"]}
+
+    # -- housekeeping ----------------------------------------------------------------------------
+    def close(self, save=True):
+        if save:
+            try:
+                KILL_FILE.write_text(json.dumps({k: v for k, v in self.known.items() if v in ("killed", "survived")}))
+            except OSError:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def expired(self):
+        return self.deadline is not None and time.time() >= self.deadline
+
+    # -- tests -----------------------------------------------------------------------------------
+    def install_tests(self, sources):
+        """Put the soft-assertion versions of the test files into every worker folder."""
+        self.sites, self.simple, self.broken = {}, {}, {}
+        compiled = {}
+        for name, source in sources.items():
+            try:
+                tree, sites = soften(source)
+            except SyntaxError as error:
+                self.broken[name] = f"SyntaxError: {error}"
+                continue
+            self.sites[name] = sites
+            self.simple[name] = simple_tests(source)
+            compiled[name] = tree
+        helpers = Path(self.tests_dir)
+        for d in self.dirs:
+            target = d / TESTS_DIR
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir()
+            if (helpers / "conftest.py").is_file():
+                shutil.copy(helpers / "conftest.py", target / "conftest.py")
+            for name, tree in compiled.items():
+                # The file pytest imports is a tiny loader that runs the soft-assertion version of the
+                # test module (compiled from the transformed AST, so line numbers stay the same).
+                code = compile(tree, str(target / name), "exec", dont_inherit=True)
+                blob = marshal.dumps(code)
+                (target / (name + ".ta")).write_bytes(blob)
+                (target / name).write_text(_LOADER_TEMPLATE.format(blob=blob.hex(), name=name))
+
+    def direct_spec(self, file, nodeid):
+        """How to run this test without pytest, or None if it needs pytest."""
+        tail = nodeid.split("::")
+        if len(tail) != 2 or tail[1] not in self.simple.get(file, ()):
+            return None
+        return {"name": tail[1], "blob": "{dir}/%s/%s.ta" % (TESTS_DIR, file), "loader": "{dir}/%s/%s" % (TESTS_DIR, file)}
+
+    # -- running children ---------------------------------------------------------------------
+    def launch(self, w, job, existing=False):
+        d = self.dirs[w]
+        by_file = {}
+        for m in job.get("muts", []):
+            by_file.setdefault(m["file"], []).append(m)
+        for file, ms in by_file.items():
+            (d / file).write_text(apply_to_text(self.orig[file], ms))
+        out = d / "ta_out.json"
+        out.unlink(missing_ok=True)
+        job = dict(job, package=self.package.name)
+        if job.get("direct"):
+            job["direct"] = {k: (v if k == "name" else v.replace("{dir}", str(d))) for k, v in job["direct"].items()}
+        pid = os.fork()
+        if pid == 0:
+            _child_main(str(d), job, str(out), existing=existing)
+        self.runs += 1
+        return pid, list(by_file), out
+
+    def run_jobs(self, jobs, timeout=None, existing=False):
+        """Run jobs in parallel; returns a result (dict, {"exit": n} or None) for each job."""
+        results = [None] * len(jobs)
+        queue = list(enumerate(jobs))
+        running = {}
+        free = list(range(self.workers))
+        timeout = timeout or (TEST_TIMEOUT + 4)
+        while queue or running:
+            while queue and free and not self.expired():
+                i, job = queue.pop(0)
+                w = free.pop()
+                pid, changed, out = self.launch(w, job, existing=existing)
+                running[pid] = (i, w, time.time(), changed, out)
+            if not running:
+                break
+            for pid in list(running):
+                i, w, started, changed, out = running[pid]
+                done, status = os.waitpid(pid, os.WNOHANG)
+                late = not done and time.time() - started > timeout
+                if late:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                if done or late:
+                    if existing:
+                        results[i] = {"exit": None if late else os.waitstatus_to_exitcode(status)}
+                    elif late:
+                        results[i] = {"timeout": True}
+                    else:
+                        try:
+                            results[i] = json.loads(out.read_text())
+                        except (OSError, ValueError):
+                            results[i] = {"crashed": True}
+                    for file in changed:
+                        (self.dirs[w] / file).write_text(self.orig[file])
+                    free.append(w)
+                    del running[pid]
+            time.sleep(0.002)
+        return results
+
+    def job(self, file, nodeid, muts, ignore, mode="first", cov=False, seed=None, limit=TEST_TIMEOUT):
+        job = {"nodeids": [nodeid], "muts": muts, "mode": mode, "cov": cov,
+               "ignore": sorted(ignore.get(file, ())), "test_timeout": limit}
+        spec = self.direct_spec(file, nodeid)
+        if spec:
+            job["direct"] = spec
+        if seed is not None:
+            job["seed"] = seed
+        return job
+
+    def executed_lines(self, sources, seconds=40):
+        """'file:line' of every package line that the given test files run on the code as it is."""
+        self.install_tests(sources)
+        self.deadline = time.time() + seconds
+        jobs = [{"nodeids": [f"{self.tests_dir}/{name}"], "muts": [], "mode": "full", "cov": True, "ignore": [],
+                 "test_timeout": TEST_TIMEOUT * 3} for name in sorted(sources) if name not in self.broken]
+        covered = set()
+        for run in self.run_jobs(jobs, timeout=seconds + 20):
+            for entry in ((run or {}).get("tests") or {}).values():
+                covered.update(entry.get("cov", ()))
+        return covered
+
+    def implausible(self, m):
+        """Cached implausible_repair(m) on the line as the change would leave it."""
+        cache = self.__dict__.setdefault("_implausible", {})
+        if m["id"] not in cache:
+            try:
+                text = apply_to_text(self.orig[m["file"]], [m])
+                new_line = text.splitlines()[m["line"] - 1]
+                cache[m["id"]] = implausible_repair(m, new_line)
+            except Exception:
+                cache[m["id"]] = False
+        return cache[m["id"]]
+
+    def killed_by_existing(self, m):
+        """True if the project's own tests fail with this change (so it is not the inverse of a bug)."""
+        status = self.known.get(m["id"])
+        if status in ("killed", "survived", "uncovered"):
+            return status == "killed"
+        if not Path("tests").is_dir():
+            return False
+        limit = max(5.0, 3 * self.baseline + 2)
+        result = self.run_jobs([{"muts": [m]}], timeout=limit, existing=True)[0] or {}
+        status = "survived" if result.get("exit") == 0 else "killed"
+        self.known[m["id"]] = status
+        return status == "killed"
+
+    # -- repairing one test ---------------------------------------------------------------------
+    def order_candidates(self, candidates, site_text, hard, window):
+        """Likely code first: what ran just before the failing check, then what the check names."""
+        wanted = names_in_check(site_text or "")
+        named = {(m["file"], m["function"]) for m in candidates if m["function"].split(".")[-1] in wanted}
+        if hard and hard.get("inner"):
+            path, _, line = hard["inner"].rpartition(":")
+            named |= {(m["file"], m["function"]) for m in self.by_line.get((path, int(line)), ())}
+        files = {f for f, _ in window | named}
+
+        def key(m):
+            where = (m["file"], m["function"])
+            tier = 0 if where in window else 1 if where in named else 2 if m["file"] in files else 3
+            return (tier, change_rank(m), m["file"], m["line"], m["start"])
+        return sorted(candidates, key=key)
+
+    def _suite_status(self, muts):
+        """{test id: failing checks} of every installed test file on the code with these changes applied."""
+        key = tuple(sorted(m["id"] for m in muts))
+        if key in self._suite_cache:
+            return self._suite_cache[key]
+        names = [name for name in sorted(self.sites) if name not in self.broken]
+        jobs = [{"nodeids": [f"{self.tests_dir}/{name}"], "muts": list(muts), "mode": "full", "cov": False,
+                 "ignore": [], "test_timeout": TEST_TIMEOUT} for name in names]
+        status = {}
+        started = time.time()
+        for result in self.run_jobs(jobs, timeout=TEST_TIMEOUT * 20):
+            for nodeid, entry in ((result or {}).get("tests") or {}).items():
+                if entry["outcome"] == "skipped":
+                    continue
+                bad = entry["nfail"] + (1 if entry.get("hard") else 0)
+                if entry["outcome"] != "passed" and not bad:
+                    bad = 1
+                status[nodeid] = bad
+        self.score_spent += time.time() - started
+        if len(self._suite_cache) > 400:
+            self._suite_cache.clear()
+        self._suite_cache[key] = status
+        return status
+
+    def explanation_score(self, m, applied):
+        """How well one change explains the failures of ALL tests (None when the time for comparing is used up).
+
+        An injected bug makes every test that runs into it fail, so undoing it repairs or shortens the failures of all
+        of them; a change that only happens to repair one test usually breaks other tests that passed."""
+        if self.score_spent > self.score_limit or self.expired():
+            return None
+        base = self._suite_status(applied)
+        after = self._suite_status(list(applied) + [m])
+        points = 0
+        for node, was in base.items():
+            now = after.get(node, was)
+            if was and not now:
+                points += POINTS_FIXED
+            elif now < was:
+                points += POINTS_BETTER
+            elif not was and now:
+                points += POINTS_BROKEN
+            elif now > was:
+                points += POINTS_WORSE
+        return points
+
+    def choose_fix(self, fixers, applied):
+        """The change to take among those that moved a failing check; None when none is acceptable.
+
+        Candidates are the changes that move the check furthest and the ones that are the most plausible bugs, one per
+        line of code; when they disagree they are compared on the whole suite."""
+        by_after = sorted(fixers, key=lambda t: (-t[0], -self.pv(t[1]), change_rank(t[1]), t[1]["file"], t[1]["line"]))
+        by_pv = sorted(fixers, key=lambda t: (-self.pv(t[1]), -t[0], change_rank(t[1]), t[1]["file"], t[1]["line"]))
+        order, seen = [], set()
+        for pair in zip(by_after, by_pv):
+            for entry in pair:
+                if id(entry) not in seen:
+                    seen.add(id(entry))
+                    order.append(entry)
+        order.extend(e for e in by_after + by_pv if id(e) not in seen)
+        pool, lines, checks = [], set(), 0
+        for a, m in order:
+            where = (m["file"], m["line"])
+            if where in lines:
+                continue
+            if checks >= 2 * FIXER_CHECKS or len(pool) >= SCORE_POOL:
+                break
+            checks += 1
+            if self.killed_by_existing(m):
+                continue
+            lines.add(where)
+            pool.append((a, m))
+        if not pool:
+            return None
+        if len(pool) == 1:
+            return pool[0]
+        top = by_after[0]
+        if top[0] == float("inf") and top is by_pv[0]:
+            return top                       # the most plausible change also repairs the check completely
+        scores = [self.explanation_score(m, applied) for _, m in pool]
+        if None in scores:
+            return pool[0]
+        self.log("    compared on the suite: " + ", ".join(
+            f"{describe(m).split(chr(10))[0][:60]} -> {sc}" for (_, m), sc in zip(pool, scores)))
+        return pool[max(range(len(pool)), key=lambda i: (scores[i], -i))]
+
+    def repair(self, file, nodeid, applied, ignore, secs=1.0):
+        """Repair the failures of one test, one at a time. Returns the test's verdict dict."""
+        verdict = {"repairs": [], "unexplained": [], "status": "passes"}
+        sites = self.sites.get(file, {})
+        limit = min(TEST_TIMEOUT, max(1.0, 4 * secs + 0.5))
+        for _ in range(MAX_ROUNDS):
+            if self.expired():
+                verdict["status"] = "unchecked"
+                return verdict
+            raw = self.run_jobs([self.job(file, nodeid, applied, ignore, cov=True)], timeout=TEST_TIMEOUT + 3)[0] or {}
+            base = (raw.get("tests") or {}).get(nodeid)
+            if base is None:
+                verdict["status"] = "broken"
+                verdict["error"] = ((raw.get("collect_errors") or [{}])[0].get("error") or "the test did not run")[-300:]
+                return verdict
+            if base["outcome"] == "skipped":
+                verdict["status"] = "skipped"
+                return verdict
+            if base["f"] is None:
+                break
+            hard = base.get("hard")
+            if hard and hard["type"] == "TimeoutError":
+                verdict["status"] = "slow"
+                return verdict
+            f = base["f"]
+            is_hard = f != int(f)
+            site = None if is_hard else next((x["sid"] for x in base["fails"] if float(x["k"]) == f), None)
+            candidates = []
+            taken = {(a["file"], a["line"]) for a in applied}     # one injected bug per line
+            for key in base.get("cov", ()):
+                path, _, line = key.rpartition(":")
+                for m in self.by_line.get((path, int(line)), ()):
+                    if m not in applied and (m["file"], m["line"]) not in taken and self.known.get(m["id"]) != "killed" \
+                            and not self.implausible(m):
+                        candidates.append(m)
+            if len(candidates) > MAX_CANDIDATES:
+                random.Random(1).shuffle(candidates)
+                candidates = candidates[:MAX_CANDIDATES]
+            window = self.window_functions(base)
+            candidates = self.order_candidates(candidates, sites.get(site, {}).get("text", ""), hard, window)
+            chosen, fixers, tried, pair = None, [], 0, None
+            influencers = []
+            base_first = next((x for x in base["fails"] if float(x["k"]) == f), None)
+            step = max(self.workers * 3, 6)
+            t_scan = time.time()
+
+            def scan(chunk):
+                """Try each change of the chunk against this test; collect the ones that fix or alter the check."""
+                nonlocal tried
+                jobs = [self.job(file, nodeid, applied + [m], ignore, limit=limit) for m in chunk]
+                for m, result in zip(chunk, self.run_jobs(jobs, timeout=limit + 2)):
+                    tried += 1
+                    entry = ((result or {}).get("tests") or {}).get(nodeid)
+                    if entry is None or entry["outcome"] == "skipped":
+                        continue
+                    after = float("inf") if entry["f"] is None else entry["f"]
+                    if after > f:
+                        fixers.append((after, m))
+                    elif after == f and entry["fails"] and base_first and not entry.get("hard"):
+                        got = entry["fails"][0]
+                        if (got.get("a"), got.get("b"), got.get("err")) != (base_first.get("a"), base_first.get("b"), base_first.get("err")):
+                            influencers.append(m)  # changes what this check sees, but does not fix it alone
+
+            scanned = 0
+            for start in range(0, len(candidates), step):
+                if self.expired():
+                    break
+                scan(candidates[start:start + step])
+                scanned = start + step
+                if any((a == float("inf") or a - f >= STRONG_GAIN) and not self.killed_by_existing(m) for a, m in fixers):
+                    # Several changes may repair this check (an injected bug, or a change that merely happens to
+                    # help): look a little further in the likely code for more of them.
+                    more = candidates[scanned:scanned + EXTRA_SCAN]
+                    for extra in range(0, len(more), step):
+                        if self.expired():
+                            break
+                        scan(more[extra:extra + step])
+                    break
+            self.log(f"  {nodeid.split('::')[-1]} f={f} tried={tried}/{len(candidates)} fixers={len(fixers)} "
+                     f"{time.time() - t_scan:.1f}s")
+            for a, m in sorted(fixers, key=lambda t: -t[0])[:6]:
+                self.log(f"      fixer after={a} pv={self.pv(m):.2f} {describe(m)}")
+            chosen = self.choose_fix(fixers, applied) if fixers else None
+            if chosen is None and not self.expired():
+                # Two bugs in one function: after one is fixed the code takes another path, so the other
+                # bug may sit on a line that did not run yet. Try pairs inside the functions that ran.
+                covered = set(base.get("cov", ()))
+                near = [m for m in self.mutants if (m["file"], m["function"]) in window and m not in applied
+                        and (m["file"], m["line"]) not in taken and self.known.get(m["id"]) != "killed"
+                        and not self.implausible(m)]
+                near.sort(key=lambda m: (f"{m['file']}:{m['line']}" not in covered, change_rank(m), m["line"]))
+                pool = influencers[:14] + [m for m in near if m not in influencers][:24]
+                chosen_pair = self.repair_pair(file, nodeid, applied, ignore, f, pool, limit) if len(pool) >= 2 else None
+                if chosen_pair:
+                    # Two changes that only repair this one check together are often a coincidence: each of the two
+                    # must also do some good on the tests of the whole suite (and none must break passing tests).
+                    marks = [self.explanation_score(chosen_pair[1], applied), self.explanation_score(chosen_pair[2], applied)]
+                    self.log(f"    pair check: {marks}")
+                    if any(mark is None or mark <= 0 for mark in marks):
+                        chosen_pair = None
+                if chosen_pair:
+                    after, m1, m2 = chosen_pair
+                    applied.extend([m1, m2])
+                    verdict["repairs"].append({
+                        "site": site, "mutant": m1["id"], "change": describe(m1) + "\n         together with " + describe(m2),
+                        "gain": None if after == float("inf") else after - f, "completes": after == float("inf"),
+                        "fixers": 0, "candidates": len(candidates), "pair": True,
+                        "muts": [self.mut_info(m1), self.mut_info(m2)], "val": min(self.pv(m1), self.pv(m2)),
+                        "first": base_first, "hard": hard if is_hard else None})
+                    continue
+            if chosen is not None:
+                after, m = chosen
+                applied.append(m)
+                verdict["repairs"].append({
+                    "site": site, "mutant": m["id"], "change": describe(m),
+                    "gain": None if after == float("inf") else after - f, "completes": after == float("inf"),
+                    "fixers": len(fixers), "candidates": len(candidates), "pair": False,
+                    "muts": [self.mut_info(m)], "val": self.pv(m),
+                    "first": next((x for x in base["fails"] if float(x["k"]) == f), None),
+                    "hard": hard if is_hard else None})
+                continue
+            info = {"site": site, "candidates": len(candidates), "tried": tried,
+                    "first": next((x for x in base["fails"] if float(x["k"]) == f), None)}
+            verdict["unexplained"].append(info)
+            if is_hard:
+                info["hard"] = hard
+                verdict["status"] = "hard"
+                return verdict
+            ignore.setdefault(file, set()).add(site)
+        if verdict["repairs"]:
+            verdict["status"] = "explained" if not verdict["unexplained"] else "partial"
+        elif verdict["unexplained"]:
+            verdict["status"] = "unexplained"
+        return verdict
+
+    def repair_pair(self, file, nodeid, applied, ignore, f, influencers, limit):
+        """Two bugs that both change one check: try pairs of the changes that influenced it."""
+        pool = influencers[:36]
+        pairs = []
+        for i, a in enumerate(pool):
+            for b in pool[i + 1:]:
+                if a["file"] == b["file"] and (a["line"] == b["line"] or a["start"] < b["end"] and b["start"] < a["end"]):
+                    continue
+                pairs.append((a, b))
+        best = None
+        step = max(self.workers * 3, 6)
+        for start in range(0, len(pairs), step):
+            if self.expired():
+                break
+            chunk = pairs[start:start + step]
+            jobs = [self.job(file, nodeid, applied + [a, b], ignore, limit=limit) for a, b in chunk]
+            for (a, b), result in zip(chunk, self.run_jobs(jobs, timeout=limit + 2)):
+                entry = ((result or {}).get("tests") or {}).get(nodeid)
+                if entry is None or entry["outcome"] == "skipped":
+                    continue
+                after = float("inf") if entry["f"] is None else entry["f"]
+                if after > f and (best is None or after > best[0]):
+                    best = (after, a, b)
+            if best and (best[0] == float("inf") or best[0] - f >= STRONG_GAIN):
+                break
+        if best and not self.killed_by_existing(best[1]) and not self.killed_by_existing(best[2]):
+            return best
+        return None
+
+    # -- whole files -------------------------------------------------------------------------------
+    def analyze(self, sources, only=None, seconds=70):
+        """Explain the failures of the given test files ({file name: source})."""
+        self.deadline = time.time() + seconds
+        started = time.time()
+        self.score_spent, self.score_limit = 0.0, SCORE_SHARE * seconds
+        self._suite_cache.clear()
+        self.install_tests(sources)
+        self.ignore = {}
+        report = {"files": {}, "complete": True}
+        for name in sorted(sources):
+            entry = report["files"].setdefault(name, {"tests": {}})
+            if name in self.broken:
+                entry["error"] = self.broken[name]
+                continue
+            first = self.run_jobs([{"nodeids": [f"{self.tests_dir}/{name}"], "muts": self.applied, "mode": "full",
+                                    "cov": False, "ignore": [], "test_timeout": TEST_TIMEOUT}], timeout=90)[0] or {}
+            if first.get("collect_errors") or not first.get("tests"):
+                entry["error"] = ((first.get("collect_errors") or [{"error": "no tests were collected"}])[0]["error"])
+                continue
+            strikes, big = 0, len(first["tests"]) >= BIG_FILE
+            for nodeid, base in first["tests"].items():
+                short = nodeid.split("::", 1)[-1]
+                if only and only not in short:
+                    continue
+                if base["outcome"] == "passed" and base["f"] is None:
+                    status = "passes"
+                    if self.applied:
+                        # passing only because of changes made for earlier tests? Then it finds a known bug.
+                        again = self.run_jobs([self.job(name, nodeid, [], {}, mode="first")], timeout=TEST_TIMEOUT + 3)[0] or {}
+                        seen = (again.get("tests") or {}).get(nodeid)
+                        if seen is not None and seen["f"] is not None:
+                            status = "covered"
+                    entry["tests"][nodeid] = {"status": status, "repairs": [], "unexplained": [], "secs": base["secs"],
+                                              "nodeid": nodeid}
+                    if status == "covered":
+                        strikes = 0
+                    continue
+                if big and strikes >= GIVE_UP_AFTER:
+                    # generated files: the class probably does not behave the way the tests assume (not a bug)
+                    entry["tests"][nodeid] = {"status": "unchecked", "repairs": [], "unexplained": [], "secs": base["secs"],
+                                              "nodeid": nodeid}
+                    continue
+                verdict = self.repair(name, nodeid, self.applied, self.ignore, base["secs"])
+                verdict["secs"] = base["secs"]
+                verdict["nodeid"] = nodeid
+                entry["tests"][nodeid] = verdict
+                if verdict["status"] in ("explained", "partial"):
+                    strikes = 0
+                elif verdict["status"] in ("unexplained", "hard", "broken", "slow"):
+                    strikes += 1
+                if self.expired():
+                    report["complete"] = False
+        report["applied"] = [describe(m) for m in self.applied]
+        report["seconds"] = round(time.time() - started, 1)
+        report["runs"] = self.runs
+        return report
+
+
+# ------------------------------------------------------------------------------------------- emit
+
+SUITE_SECONDS = 80          # the kept tests together should run in less than this on the repaired code
+VERIFY_RUNS = 3             # fresh-process runs (own hash seed, own test order) before the files are final
+
+
+def repair_risk(repair):
+    """Rough chance that a change is a coincidence rather than the inverse of a bug (0.05 .. 0.5)."""
+    risk = 0.35 - 0.05 * repair.get("val", 0.0)
+    if repair.get("pair"):
+        risk += 0.1
+    return min(0.5, max(0.05, risk))
+
+
+class Emitter:
+    """Turns the verdicts of Engine.analyze into the final, verified test files."""
+
+    def __init__(self, engine, sources, report, log=None):
+        self.eng = engine
+        self.sources = sources
+        self.report = report
+        self.log = log or (lambda *a: None)
+        self.notes = []                     # human readable decisions
+        self.tests = {}                     # (file, key) -> verdict of the tests that are still in
+        for name, entry in report["files"].items():
+            for nodeid, verdict in entry.get("tests", {}).items():
+                if verdict["status"] in ("explained", "partial") and verdict["repairs"] \
+                        and pokes_internals(sources.get(name, ""), test_key(nodeid)):
+                    self.notes.append(f"{name}::{test_key(nodeid)}: dropped (sets private attributes or reads a moving clock)")
+                elif verdict["status"] in ("explained", "partial") and verdict["repairs"]:
+                    self.tests[(name, test_key(nodeid))] = verdict
+                elif verdict["status"] not in ("passes", "covered"):
+                    self.notes.append(f"{name}::{test_key(nodeid)}: dropped ({verdict['status']})")
+        self.final = {}
+        self.bugs = []
+        self.used_names = set()
+
+    # -- building the files ------------------------------------------------------------------------
+    def build(self):
+        """The files with only the tests that are in (checks are switched off later, per test, by _verify_in_process)."""
+        self.final = {}
+        by_file = {}
+        for (name, key) in self.tests:
+            by_file.setdefault(name, set()).add(key)
+        for name, keys in by_file.items():
+            try:
+                pruned, kept = prune_source(self.sources[name], keys)
+            except SyntaxError:
+                continue
+            if kept:
+                self.final[name] = pruned
+        return self.final
+
+    def _split(self, name, keys, ids):
+        """Move tests into a file of their own in which the checks `ids` (sites of the current file) do nothing.
+
+        Tests of one file often share helper code, so a check that is switched off for one test would be switched off for
+        every test of the file; a copy of the file per set of switched-off checks keeps the other tests sharp."""
+        sites = self.eng.sites[name]
+        text = neutralise(self.final[name], sites, {i for i in ids if i in sites})
+        base = name[:-3] if name.endswith(".py") else name
+        base = base.split("__n")[0]
+        number = 1
+        while f"{base}__n{number}.py" in self.final or f"{base}__n{number}.py" in self.used_names:
+            number += 1
+        new = f"{base}__n{number}.py"
+        self.used_names.add(new)
+        text, kept = prune_source(text, set(keys))
+        if not kept:
+            return
+        self.final[new] = text
+        for key in keys:
+            verdict = self.tests.pop((name, key), None)
+            if verdict is None:
+                continue
+            head, _, rest = verdict["nodeid"].partition("::")
+            folder = head.rsplit("/", 1)[0] + "/" if "/" in head else ""
+            self.tests[(new, key)] = dict(verdict, nodeid=f"{folder}{new}::{rest}")
+        self.notes.append(f"{new}: {len(keys)} test(s) with {len(ids)} check(s) switched off that fail on the repaired code")
+
+    def _verify_in_process(self, rounds=3):
+        """Run the files on the repaired code; switch off checks that still fail (per test), drop tests that crash."""
+        for _ in range(rounds):
+            if not self.final:
+                return
+            self.eng.install_tests(self.final)
+            runs = self.eng.run_jobs([{"nodeids": [TESTS_DIR], "muts": self.eng.applied, "mode": "full", "cov": False,
+                                       "ignore": [], "test_timeout": TEST_TIMEOUT, "seed": seed}
+                                      for seed in (1, 2)], timeout=240)
+            todo_sites, drop = {}, set()
+            for run in runs:
+                tests = (run or {}).get("tests") or {}
+                if not tests:
+                    self.notes.append("verification run produced no result")
+                    continue
+                for nodeid, entry in tests.items():
+                    if entry["f"] is None and entry["outcome"] == "passed":
+                        continue
+                    name = nodeid.split("::")[0].split("/")[-1]
+                    key = test_key(nodeid)
+                    if entry.get("hard") or entry["outcome"] != "passed" and not entry["fails"]:
+                        drop.add((name, key))
+                        self.notes.append(f"{name}::{key}: dropped (crashes on the repaired code)")
+                    else:
+                        found = todo_sites.setdefault((name, key), set())
+                        found.update(x["sid"] for x in entry["fails"])
+                        if entry["nfail"] > len(entry["fails"]):
+                            found.add(-1)                   # more failures than listed: look again
+            for key in drop:
+                self.tests.pop(key, None)
+            if not todo_sites and not drop:
+                return
+            groups = {}
+            for (name, key), ids in todo_sites.items():
+                ids.discard(-1)
+                if (name, key) in self.tests and name in self.final and ids:
+                    groups.setdefault((name, frozenset(ids)), []).append(key)
+            for (name, ids), keys in groups.items():
+                self._split(name, keys, ids)
+            keep = {}
+            for (name, key) in self.tests:
+                keep.setdefault(name, set()).add(key)
+            for name in list(self.final):
+                if name not in keep:
+                    del self.final[name]
+                else:
+                    self.final[name], _ = prune_source(self.final[name], keep[name])
+
+    def _alone(self):
+        """{test: [repairs the test finds alone]}: the test fails when only that bug is put back."""
+        eng = self.eng
+        eng.install_tests(self.final)
+        jobs, owners = [], []
+        for (name, key), verdict in self.tests.items():
+            if name not in self.final:
+                continue
+            for repair in verdict["repairs"]:
+                ids = {mi["id"] for mi in repair["muts"]}
+                rest = [m for m in eng.applied if m["id"] not in ids]
+                jobs.append(eng.job(name, verdict["nodeid"], rest, {}, mode="first"))
+                owners.append(((name, key), repair))
+        found = {}
+        for (test, repair), result in zip(owners, eng.run_jobs(jobs, timeout=TEST_TIMEOUT + 4)):
+            entry = next(iter(((result or {}).get("tests") or {}).values()), None)
+            if entry is not None and entry["f"] is not None:
+                found.setdefault(test, []).append(repair)
+        return found
+
+    # -- consistency between repairs ---------------------------------------------------------------
+    _STRICT = {"<": ("lt", True), "<=": ("lt", False), ">": ("gt", True), ">=": ("gt", False)}
+
+    def _strictness_votes(self, repair):
+        """[(file, family, attribute names, to_strict)] for each comparison in the repair that changes only strictness."""
+        votes = []
+        for mi in repair.get("muts", []):
+            before = self._STRICT.get((mi.get("original") or "").strip())
+            after = self._STRICT.get((mi.get("replacement") or "").strip())
+            if not before or not after or before[0] != after[0] or before[1] == after[1]:
+                continue
+            try:
+                line = self.eng.orig[mi["file"]].splitlines()[mi["line"] - 1]
+            except (KeyError, IndexError):
+                continue
+            names = frozenset(re.findall(r"\.([A-Za-z_]\w*)", line.split("#", 1)[0]))
+            if names:
+                votes.append((mi["file"], before[0], names, after[1]))
+        return votes
+
+    def drop_inconsistent(self, alone):
+        """Drop tests whose repairs contradict the majority of the other repairs on the same kind of comparison.
+
+        Correct code is consistent: if `now < item.expires` means "still valid" in one method, it means that in the
+        others too. An injected bug breaks this in one place, and undoing it restores it. When the repairs that the
+        tests ask for go both ways on comparisons of the same attributes (some make `<=` strict, others make `<`
+        non-strict), the tests of the smaller side expect the opposite meaning: their expectation is the mistake."""
+        votes = []                                   # (test, file, family, names, to_strict)
+        for test, repairs in alone.items():
+            for repair in repairs:
+                for file, family, names, strict in self._strictness_votes(repair):
+                    votes.append((test, file, family, names, strict))
+        losers = set()
+        for test, file, family, names, strict in votes:
+            same = [v for v in votes if v[1] == file and v[2] == family and v[3] & names]
+            agree = {v[0] for v in same if v[4] == strict}
+            disagree = {v[0] for v in same if v[4] != strict}
+            if len(disagree) > len(agree):
+                losers.add(test)
+        for test in losers:
+            self.notes.append(f"{test[0]}::{test[1]}: dropped (its repair contradicts the other tests on similar comparisons)")
+            alone.pop(test, None)
+        return alone
+
+    # -- choosing ----------------------------------------------------------------------------------
+    def choose(self, alone):
+        """One witness per bug, preferring tests with few and safe repairs; then the suite time limit."""
+        witnesses = {}                                   # change id -> tests that find it alone
+        for test, repairs in alone.items():
+            for repair in repairs:
+                witnesses.setdefault(repair["mutant"], []).append(test)
+        risk = {test: sum(repair_risk(r) for r in self.tests[test]["repairs"]) for test in alone}
+        chosen, covered = [], set()
+        while True:
+            best, best_score = None, 0.0
+            for test, repairs in alone.items():
+                if test in chosen:
+                    continue
+                new = {r["mutant"] for r in repairs} - covered
+                if not new:
+                    continue
+                score = len(new) / (0.5 + risk[test])
+                if score > best_score:
+                    best, best_score = test, score
+            if best is None:
+                break
+            chosen.append(best)
+            covered |= {r["mutant"] for r in alone[best]}
+        for test in alone:
+            if test not in chosen:
+                self.notes.append(f"{test[0]}::{test[1]}: dropped (its bugs are found by other tests)")
+        # suite time limit
+        total = sum(self.tests[t].get("secs") or 0.0 for t in chosen)
+        if total > SUITE_SECONDS:
+            chosen.sort(key=lambda t: -len(alone[t]) / max(0.05, self.tests[t].get("secs") or 0.05))
+            kept, used = [], 0.0
+            for t in chosen:
+                cost = self.tests[t].get("secs") or 0.0
+                if used + cost <= SUITE_SECONDS:
+                    kept.append(t)
+                    used += cost
+                else:
+                    self.notes.append(f"{t[0]}::{t[1]}: dropped (suite time limit)")
+            chosen = kept
+        return chosen, covered
+
+    def _fresh_process_runs(self, count=VERIFY_RUNS):
+        """Run the final files in new interpreters (random hash seed and order) on the repaired code.
+
+        Returns {(file, key)} of tests that failed or changed outcome between runs."""
+        eng = self.eng
+        tree = eng.tmp / "verify"
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir()
+        shutil.copytree(eng.package, tree / eng.package.name, ignore=shutil.ignore_patterns("__pycache__"))
+        by_file = {}
+        for m in eng.applied:
+            by_file.setdefault(m["file"], []).append(m)
+        for file, ms in by_file.items():
+            (tree / file).write_text(apply_to_text(eng.orig[file], ms))
+        if Path("tests").is_dir():
+            shutil.copytree("tests", tree / "tests", ignore=shutil.ignore_patterns("__pycache__"))
+        target = tree / TESTS_DIR
+        target.mkdir()
+        if (Path(self.eng.tests_dir) / "conftest.py").is_file():
+            shutil.copy(Path(self.eng.tests_dir) / "conftest.py", target / "conftest.py")
+        for name, source in self.final.items():
+            (target / name).write_text(source)
+        outcomes = []
+        for n in range(count):
+            out = tree / f"out{n}.json"
+            job = {"nodeids": [TESTS_DIR], "muts": [], "mode": "full", "cov": False, "ignore": [],
+                   "test_timeout": TEST_TIMEOUT, "seed": 100 + n, "package": eng.package.name}
+            (tree / f"job{n}.json").write_text(json.dumps(job))
+            env = dict(os.environ, PYTHONHASHSEED=str(random.randint(1, 2 ** 31 - 1)), PYTHONDONTWRITEBYTECODE="1")
+            try:
+                subprocess.run([sys.executable, str(Path(__file__).resolve()), "_child", str(tree), str(tree / f"job{n}.json"),
+                                str(out)], env=env, cwd=str(tree), timeout=300, capture_output=True)
+                data = json.loads(out.read_text()).get("tests", {})
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                data = None
+            outcomes.append(data)
+        bad = set()
+        known = [o for o in outcomes if o]
+        if len(known) < count:
+            self.notes.append("a verification run did not finish (suite too slow?)")
+        for data in known:
+            for nodeid, entry in data.items():
+                if entry["f"] is not None or entry["outcome"] != "passed":
+                    bad.add((nodeid.split("::")[0].split("/")[-1], test_key(nodeid)))
+        return bad
+
+    def run(self):
+        """The whole procedure. Returns {file name: final source}."""
+        eng = self.eng
+        self.build()
+        self._verify_in_process()
+        alone = self._alone() if self.final else {}
+        alone = self.drop_inconsistent(alone)
+        for test in list(self.tests):
+            if test not in alone:
+                self.notes.append(f"{test[0]}::{test[1]}: dropped (no single bug makes it fail on the repaired code)")
+        chosen, covered = self.choose(alone) if alone else ([], set())
+        self.tests = {t: v for t, v in self.tests.items() if t in chosen}
+        self.bugs = covered
+        keep = {}
+        for (name, key) in self.tests:
+            keep.setdefault(name, set()).add(key)
+        self.final = {name: prune_source(src, keep[name])[0] for name, src in self.final.items() if name in keep}
+        for _ in range(2):
+            if not self.final:
+                break
+            bad = self._fresh_process_runs()
+            if not bad:
+                break
+            for test in bad:
+                if test in self.tests:
+                    self.notes.append(f"{test[0]}::{test[1]}: dropped (fails or changes on a fresh run of the repaired code)")
+                    del self.tests[test]
+            keep = {}
+            for (name, key) in self.tests:
+                keep.setdefault(name, set()).add(key)
+            self.final = {name: prune_source(src, keep[name])[0] for name, src in self.final.items() if name in keep}
+        return self.final
+
+
+# ---------------------------------------------------------------------------------- the CLI part
+
+def read_sources(files):
+    sources = {}
+    paths = [Path(f) for f in files] if files else sorted(Path(TESTS_DIR).glob("test_*.py"))
+    for path in paths:
+        if path.is_file():
+            sources[path.name] = path.read_text(encoding="utf-8", errors="replace")
+    return sources
+
+
+def load_targets():
+    """Lines the caller wants the tests to run: [{"file", "line", "code", "function"}], from .oracle_targets.json."""
+    try:
+        data = json.loads(TARGETS_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    return [t for t in data if isinstance(t, dict) and isinstance(t.get("file"), str) and isinstance(t.get("line"), int)]
+
+
+def format_targets(targets, covered, limit=12):
+    missing = [t for t in targets if f"{t['file']}:{t['line']}" not in covered]
+    lines = [f"lines of the code you were asked to aim at: your tests run {len(targets) - len(missing)} of {len(targets)}"]
+    if missing:
+        lines.append("not run by your tests yet (call the code in a way that reaches them):")
+        for t in missing[:limit]:
+            where = f"   ({t['function']})" if t.get("function") else ""
+            lines.append(f"   {t['file']}:{t['line']}  {str(t.get('code', ''))[:110]}{where}")
+        if len(missing) > limit:
+            lines.append(f"   ... and {len(missing) - limit} more")
+    return "\n".join(lines)
+
+
+def prepare_sources(files):
+    """Read the test files; returns (sources to analyse, {name: why the grader would reject the file})."""
+    sources, rejected = {}, {}
+    for name, text in read_sources(files).items():
+        text = strip_unused_forbidden_imports(text)
+        reason = unsafe_reason(text)
+        if reason and not reason.startswith("syntax error"):
+            rejected[name] = reason
+        else:
+            sources[name] = text
+    return sources, rejected
+
+
+def format_report(report, sites):
+    lines = []
+    for name, entry in report["files"].items():
+        if entry.get("error"):
+            lines.append(f"{name}: BROKEN, pytest could not collect it:\n{entry['error']}")
+            continue
+        for nodeid, verdict in entry["tests"].items():
+            short = nodeid.split("::", 1)[-1]
+            status = verdict["status"]
+            if status == "passes":
+                lines.append(f"{short}: passes on the current code (so it shows no bug)")
+                continue
+            if status == "covered":
+                lines.append(f"{short}: COVERED - it fails on the code, but the changes that explain the tests above "
+                             "already make it pass (it finds a bug that is already explained)")
+                continue
+            lines.append(f"{short}: {status.upper()}")
+            if status == "slow":
+                lines.append("   the test takes too long; shrink its loops")
+            if status == "broken":
+                lines.append(f"   {verdict.get('error', '')}")
+            for r in verdict["repairs"]:
+                site = sites.get(name, {}).get(r["site"], {}) if r["site"] is not None else {}
+                lines.append(f"   L{site.get('line', '?')}  {site.get('text', '(an exception)')[:120]}")
+                first = r.get("first") or {}
+                if first.get("op"):
+                    lines.append(f"      the check got {first['a']} {first['op']} {first['b']}, which is False")
+                if first.get("err"):
+                    lines.append(f"      the check raised {first['err']}")
+                if r.get("hard"):
+                    h = r["hard"]
+                    lines.append(f"      the test crashed with {h['type']}: {h['msg']} (test line {h.get('line')}, code at {h.get('inner')})")
+                tail = "the test then passes" if r["completes"] else f"the test then runs {int(r['gain'])} more checks"
+                lines.append(f"      EXPLAINED: a bug is likely at {r['change']}   ({tail})")
+            for u in verdict["unexplained"]:
+                site = sites.get(name, {}).get(u["site"], {}) if u.get("site") is not None else {}
+                first = u.get("first") or {}
+                lines.append(f"   L{site.get('line', '?')}  {site.get('text', '(an exception)')[:120]}")
+                if first.get("op"):
+                    lines.append(f"      the check got {first['a']} {first['op']} {first['b']}, which is False")
+                if first.get("err"):
+                    lines.append(f"      the check raised {first['err']}")
+                if u.get("hard"):
+                    h = u["hard"]
+                    lines.append(f"      the test crashed with {h['type']}: {h['msg']} (test line {h.get('line')}, code at {h.get('inner')})")
+                lines.append(f"      NOT EXPLAINED: none of the {u['tried']} one-token changes tried on the code this test ran "
+                             "repairs it; the expectation is probably wrong (or two bugs act together)")
+    if report["applied"]:
+        lines.append("")
+        lines.append(f"{len(report['applied'])} change(s) explain the failures so far (likely bugs):")
+        lines.extend("   " + a for a in report["applied"])
+    lines.append(f"({report['seconds']} s, {report['runs']} runs"
+                 f"{'' if report['complete'] else '; time ran out, some tests were not judged'})")
+    return "\n".join(lines)
+
+
+def write_emitted(final, analysed, out_dir, backup):
+    """Write the final files; files that were analysed but have no test left are removed.
+
+    A file may have been split into `<name>__n1.py`, ... (see Emitter._split); the pieces of an earlier run go too."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def pieces(name):
+        stem = name[:-3] if name.endswith(".py") else name
+        return [path.name for path in out.glob(f"{stem}__n*.py")]
+
+    if backup:
+        saved = Path(".oracle_backup")
+        saved.mkdir(exist_ok=True)
+        for name in analysed:
+            for old in [name] + pieces(name):
+                if (out / old).is_file():
+                    shutil.copy(out / old, saved / old)
+    for name in analysed:
+        for old in [name] + pieces(name):
+            if old not in final and (out / old).is_file():
+                (out / old).unlink()
+    for name, source in final.items():
+        (out / name).write_text(source)
+
+
+def _watchdog(seconds):
+    """Stop the whole run when it takes far longer than planned (a hung child, a very slow machine)."""
+    def expired(signum, frame):
+        print(f"oracle_check: stopped after {seconds} s without finishing; use fewer or smaller tests, or a larger --time",
+              flush=True)
+        if os.getpgrp() == os.getpid():          # started in its own session: take the forked children along
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.killpg(0, signal.SIGKILL)
+        os._exit(3)
+    signal.signal(signal.SIGALRM, expired)
+    signal.alarm(int(seconds))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("command", nargs="?", default="check")
+    parser.add_argument("files", nargs="*")
+    parser.add_argument("--time", type=float, default=60)
+    parser.add_argument("--only", default="")
+    parser.add_argument("--json", default="")
+    parser.add_argument("--out", default="")
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--help", action="store_true")
+    args = parser.parse_args(argv)
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    command, files = args.command, args.files
+    if command == "_child":                      # internal: one fresh-process test run (see Emitter)
+        workdir, job_path, out_path = files
+        _child_main(workdir, json.loads(Path(job_path).read_text()), out_path)
+        return 0
+    if command not in ("check", "emit", "cover"):
+        files, command = [command] + files, "check"
+    sources, rejected = prepare_sources(files)
+    if not sources and not rejected:
+        print("oracle_check: no test files found (write tests into tests_new/ first)")
+        return 1
+    for name, reason in sorted(rejected.items()):
+        print(f"{name}: REJECTED by the grader ({reason}); the whole file would be thrown away. "
+              "Remove that import/name and rewrite the file.")
+    if command == "check":
+        _watchdog(args.time + 45)
+    else:
+        _watchdog(args.time * 2.2 + 120)
+    log = print if os.environ.get("TA_DEBUG") else None
+    engine = Engine(".", workers=args.workers or None, log=log)
+    try:
+        if command == "cover":
+            covered = engine.executed_lines(sources, seconds=args.time) if sources else set()
+            print(f"cover: {len(covered)} package lines run by {len(sources)} file(s)")
+            if args.json:
+                Path(args.json).write_text(json.dumps({"executed": sorted(covered)}))
+            return 0
+        if command == "check":
+            report = engine.analyze(sources, only=args.only or None, seconds=args.time) if sources else None
+            if report is not None:
+                print(format_report(report, engine.sites))
+                targets = load_targets()
+                if targets and not args.only:
+                    print()
+                    print(format_targets(targets, engine.executed_lines(sources, seconds=25)))
+                if args.json:
+                    Path(args.json).write_text(json.dumps(report))
+            return 0
+        engine.applied = []
+        started = time.time()
+        report = engine.analyze(sources, seconds=args.time * 0.6) if sources else {"files": {}, "complete": True,
+                                                                                    "applied": [], "seconds": 0, "runs": 0}
+        emitter = Emitter(engine, sources, report, log=log)
+        final = emitter.run() if sources else {}
+        emitter.notes.extend(f"{name}: dropped (rejected by the grader: {reason})" for name, reason in sorted(rejected.items()))
+        write_emitted(final, {**sources, **{name: "" for name in rejected}}, args.out or TESTS_DIR, backup=not args.out)
+        print(format_emit(report, emitter, engine, time.time() - started))
+        if args.json:
+            Path(args.json).write_text(json.dumps({"report": report, "kept": sorted(f"{a}::{b}" for a, b in emitter.tests),
+                                                   "notes": emitter.notes}))
+    finally:
+        engine.close()
+    return 0
+
+
+def format_emit(report, emitter, engine, seconds):
+    lines = []
+    total = sum(len(e.get("tests", {})) for e in report["files"].values())
+    lines.append(f"emit: kept {len(emitter.tests)} of {total} tests in {len(emitter.final)} file(s); "
+                 f"they find {len(emitter.bugs)} distinct likely bug(s)")
+    seen = set()
+    for (name, key), verdict in sorted(emitter.tests.items()):
+        for repair in verdict["repairs"]:
+            if repair["mutant"] in seen:
+                continue
+            seen.add(repair["mutant"])
+            lines.append(f"   BUG  {repair['change']}   [{name}::{key}]")
+    if not report["complete"]:
+        lines.append("   WARNING: time ran out before every test was judged; run again with a larger --time")
+    for note in emitter.notes[:40]:
+        lines.append("   " + note)
+    lines.append(f"({seconds:.0f} s, {engine.runs} runs)")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

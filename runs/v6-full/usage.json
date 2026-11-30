@@ -1,0 +1,44 @@
+{
+  "run": "v6-full",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 2202,
+      "model_calls": 33,
+      "prompt_tokens": 263887,
+      "completion_tokens": 94787,
+      "total_tokens": 358674,
+      "token_limit": 400000,
+      "cost_usd": 0.040607,
+      "test_files": [
+        "test_lfucache.py",
+        "test_rr_cache.py",
+        "test_tlrucache.py"
+      ]
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 3482,
+      "model_calls": 30,
+      "prompt_tokens": 298888,
+      "completion_tokens": 70888,
+      "total_tokens": 369776,
+      "token_limit": 400000,
+      "cost_usd": 0.040522,
+      "test_files": [
+        "test_sortedkeylist_part2.py",
+        "test_sortedlist_part1.py",
+        "test_sortedlist_part4.py",
+        "test_sortedlist_part5.py",
+        "test_sortedlist_part6.py",
+        "test_sortedset_part1.py",
+        "test_sortedset_part2.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.081129,
+  "total_tokens": 728450
+}

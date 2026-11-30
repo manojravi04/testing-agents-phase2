@@ -1,0 +1,89 @@
+{
+  "run": "abbey-v7",
+  "bugs": 40,
+  "bugs_found": 9,
+  "false_alarms": 38,
+  "detection_rate": 0.225,
+  "score": -10.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 234,
+      "valid_tests": 202,
+      "false_alarms": 32,
+      "false_alarm_tests": [
+        "test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_item_access_does_not_expire",
+        "test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_just_past_expiry_is_expired",
+        "test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_many_items_access_order",
+        "test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_new_item_after_expired_item",
+        "test_focus_14_ttlcache_expire.py::test_expire_boundary_within_ttl",
+        "test_focus_15_lfucache_getitem.py::test_lfu_getitem_frequency_tiebreak",
+        "test_focus_18_cache_init.py::test_init_with_getsizeof_none",
+        "test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_expired_item_raises_keyerror",
+        "test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_item_at_maxsize",
+        "test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_item_just_after_expiry",
+        "test_focus_26_lfucache_setitem.py::test_lfu_setitem_with_getsizeof",
+        "test_focus_27_ttlcache_delitem.py::TestTTLCacheDelitem::test_delitem_expired_key_raises_keyerror",
+        "test_focus_27_ttlcache_delitem.py::TestTTLCacheDelitem::test_delitem_just_after_expiry_fails",
+        "test_focus_30_hashkey.py::test_hashkey_kwargs_sorted",
+        "test_focus_35_lrucache_getitem.py::test_getitem_lru_eviction",
+        "test_focus_36_mrucache_getitem.py::test_getitem_at_maxsize_updates_mru",
+        "test_focus_36_mrucache_getitem.py::test_getitem_existing_key_updates_order",
+        "test_focus_36_mrucache_getitem.py::test_getitem_missing_key_does_not_update_cache",
+        "test_focus_36_mrucache_getitem.py::test_getitem_multiple_accesses_updates_order",
+        "test_focus_36_mrucache_getitem.py::test_getitem_preserves_values",
+        "test_focus_42_cache_repr.py::test_repr_cache_with_large_maxsize",
+        "test_focus_42_cache_repr.py::test_repr_cache_with_one_item",
+        "test_focus_43_fifocache_popitem.py::test_popitem_after_add_then_add_again",
+        "test_focus_43_fifocache_popitem.py::test_popitem_with_custom_getsizeof",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateEvictionOrder::test_access_moves_item_to_most_recently_used",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateEvictionOrder::test_eviction_removes_oldest_when_accessing_middle",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateMultipleAccesses::test_access_lru_item_makes_it_mru",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateMultipleAccesses::test_multiple_accesses_updates_order",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateSizeBoundary::test_cache_size_2",
+        "test_focus_45_mrucache_update.py::TestMRUCacheUpdateSizeBoundary::test_cache_size_3",
+        "test_focus_47_rrcache_popitem.py::test_popitem_multiple_calls",
+        "test_focus_50_ttlcache_popitem_reach.py::test_popitem_mixed_expired_and_valid"
+      ],
+      "bugs_found": 1,
+      "found": [
+        "__init__-181-efd2101d"
+      ],
+      "detection_rate": 0.05,
+      "score": -15.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 285,
+      "valid_tests": 279,
+      "false_alarms": 6,
+      "false_alarm_tests": [
+        "test_focus_03_sortedlist_index.py::test_index_start_negative_one",
+        "test_focus_06_sortedlist_irange.py::test_irange_with_minimum_none_inclusive_false",
+        "test_focus_19_sortedlist_discard_reach.py::test_discard_all_duplicates",
+        "test_focus_27_sortedlist_delete.py::test_delete_from_small_list_triggers_merge",
+        "test_focus_42_sortedkeylist_bisect_key_right.py::test_insert_at_beginning",
+        "test_focus_42_sortedkeylist_bisect_key_right.py::test_key_larger_than_all_elements"
+      ],
+      "bugs_found": 8,
+      "found": [
+        "sortedlist-411-908d90ba",
+        "sortedlist-1946-a9b457f5",
+        "sortedlist-1943-281a9af4",
+        "sortedlist-1422-e3c20c9c",
+        "sortedlist-1253-a2aae0c6",
+        "sortedset-400-0ae45178",
+        "sortedlist-379-f462d251",
+        "sortedlist-1187-1e9807de"
+      ],
+      "detection_rate": 0.4,
+      "score": 5.0
+    }
+  ]
+}

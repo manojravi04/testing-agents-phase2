@@ -1,0 +1,62 @@
+{
+  "run": "v8-sc",
+  "bugs": 40,
+  "bugs_found": 9,
+  "false_alarms": 11,
+  "detection_rate": 0.225,
+  "score": 3.5,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [
+        "no test files to measure"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 43,
+      "valid_tests": 32,
+      "false_alarms": 11,
+      "false_alarm_tests": [
+        "test_sortedkeylist___contains.py::test_contains_not_found",
+        "test_sortedkeylist_irange_key.py::TestIrangleKeyEdgeCases::test_irange_key_single_element",
+        "test_sortedkeylist_irange_key.py::TestIrangleKeyMaxBoundary::test_irange_key_max_key_exceeds_all_with_inclusive_false",
+        "test_sortedkeylist_irange_key.py::TestIrangleKeyMaxBoundary::test_irange_key_min_max_both_exceeding_with_inclusive_true",
+        "test_sortedkeylist_irange_key.py::TestIrangleKeyWithKeyFunction::test_irange_key_with_modulo_key_exceeds_max",
+        "test_sortedkeylist_irange_key.py::TestIrangleKeyWithKeyFunction::test_irange_key_with_neg_key_exceeds_max",
+        "test_sortedlist__check.py::test_check_maxes_length_equals_lists_length",
+        "test_sortedlist__delete.py::test_delete_below_load_factor_half",
+        "test_sortedlist_index.py::TestIndexNegativeIndicesEdgeCases::test_negative_start_and_stop",
+        "test_sortedlist_index.py::TestIndexNegativeIndicesEdgeCases::test_negative_stop_beyond_list",
+        "test_sortedlist_index.py::TestIndexNegativeStop::test_negative_stop_zero"
+      ],
+      "bugs_found": 9,
+      "found": [
+        "sortedlist-1665-5b2d934b",
+        "sortedlist-411-908d90ba",
+        "sortedlist-1943-281a9af4",
+        "sortedlist-1422-e3c20c9c",
+        "sortedlist-1253-a2aae0c6",
+        "sortedlist-1664-a1fbf26e",
+        "sortedlist-789-eb6b3530",
+        "sortedlist-379-f462d251",
+        "sortedlist-1187-1e9807de"
+      ],
+      "detection_rate": 0.45,
+      "score": 3.5
+    }
+  ]
+}

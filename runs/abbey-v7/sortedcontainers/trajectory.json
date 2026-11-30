@@ -1,0 +1,650 @@
+{
+ "focused_loop": [
+  {
+   "function": "SortedList._loc",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 5,
+   "reach_tests": 8
+  },
+  {
+   "function": "SortedKeyList.index",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.index",
+   "written": true,
+   "repaired": true,
+   "tests": 22,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.__contains__",
+   "written": true,
+   "tests": 9,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.irange_key",
+   "written": true,
+   "tests": 12,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.irange",
+   "written": true,
+   "tests": 14,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.count",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.count",
+   "written": true,
+   "tests": 8,
+   "failing": 7,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.__init__",
+   "written": true,
+   "repaired": true,
+   "tests": 14,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.pop",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.discard",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.remove",
+   "written": true,
+   "tests": 10,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.__make_cmp",
+   "written": false
+  },
+  {
+   "function": "SortedList.islice",
+   "written": true,
+   "tests": 10,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.add",
+   "written": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.add",
+   "written": true,
+   "tests": 11,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.bisect_left",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.discard",
+   "written": true,
+   "tests": 11,
+   "failing": 9,
+   "unreached": 1,
+   "reach_tests": 7
+  },
+  {
+   "function": "SortedList.remove",
+   "written": true,
+   "tests": 16,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.__init__",
+   "written": true,
+   "tests": 11,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList._check",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList._check",
+   "written": true,
+   "repaired": true,
+   "tests": 15,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.__getitem__",
+   "written": true,
+   "tests": 13,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList._pos",
+   "written": true,
+   "tests": 19,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList._delete",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList._delete",
+   "written": true,
+   "repaired": true,
+   "tests": 14,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList._build_index",
+   "written": false
+  },
+  {
+   "function": "SortedList.__delitem__",
+   "written": false
+  },
+  {
+   "function": "SortedList._islice",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.update",
+   "written": true,
+   "tests": 9,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.update",
+   "written": true,
+   "repaired": true,
+   "tests": 15,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.update",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList._expand",
+   "written": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList._expand",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.__init__",
+   "written": true,
+   "repaired": true,
+   "tests": 13,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.count",
+   "written": true,
+   "tests": 8,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.difference_update",
+   "written": false
+  },
+  {
+   "function": "SortedSet.update",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.__init__",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.bisect_key_left",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.bisect_key_right",
+   "written": true,
+   "tests": 10,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.bisect_right",
+   "written": true,
+   "tests": 10,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.pop",
+   "written": true,
+   "tests": 17,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedKeyList.irange",
+   "written": true,
+   "tests": 13,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.__new__",
+   "written": true,
+   "tests": 9,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict._check",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedList.clear",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.__make_cmp",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 1,
+   "reach_tests": 7
+  },
+  {
+   "function": "SortedSet._check",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.__repr__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.setdefault",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "recursive_repr",
+   "written": true,
+   "tests": 11,
+   "failing": 11,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.__repr__",
+   "written": true,
+   "repaired": true,
+   "tests": 16,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.add",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedSet.discard",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.__or__",
+   "written": true,
+   "tests": 13,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.__ror__",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "SortedDict.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 3,
+   "unreached": 0
+  }
+ ],
+ "verdicts": [],
+ "repair_check": {
+  "failing": 88,
+  "repairable": 53,
+  "dropped": 35,
+  "finished": true,
+  "tried": 1061,
+  "candidates": 1061,
+  "repairs": {
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprDecorator::test_decorator_applied": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprDecorator::test_fillvalue_custom_string": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprDecorator::test_fillvalue_default": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprDecorator::test_multiple_objects_independent": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprDecorator::test_repr_running_set_cleared": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprEdgeCases::test_different_fillvalue_types": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprEdgeCases::test_empty_repr_running_initially": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprState::test_different_objects_same_decorator": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprState::test_multiple_sequential_calls": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_54_recursive_repr.py::TestRecursiveReprState::test_state_after_first_call": [
+    "sortedcontainers/sortedlist.py:67  -> not ",
+    "sortedcontainers/sortedlist.py:67 in -> not in"
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_single_element": [
+    "sortedcontainers/sortedlist.py:170  -> not ",
+    "sortedcontainers/sortedlist.py:170 is not -> is",
+    "sortedcontainers/sortedlist.py:354 0 -> 1",
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard_reach.py::test_discard_all_duplicates": [
+    "sortedcontainers/sortedlist.py:170  -> not ",
+    "sortedcontainers/sortedlist.py:170 is not -> is"
+   ],
+   "tests_new/test_focus_06_sortedlist_irange.py::test_irange_with_minimum_none_inclusive_false": [
+    "sortedcontainers/sortedlist.py:354 0 -> 1",
+    "sortedcontainers/sortedlist.py:1111 0 -> 1"
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_first_element": [
+    "sortedcontainers/sortedlist.py:354 0 -> 1",
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_09_sortedlist_contains.py::test_sortedList_contains_after_add": [
+    "sortedcontainers/sortedlist.py:379  -> not "
+   ],
+   "tests_new/test_focus_09_sortedlist_contains.py::test_sortedList_contains_single_element": [
+    "sortedcontainers/sortedlist.py:379  -> not "
+   ],
+   "tests_new/test_focus_09_sortedlist_contains.py::test_sortedList_contains_value_exists": [
+    "sortedcontainers/sortedlist.py:379  -> not ",
+    "sortedcontainers/sortedlist.py:380 False -> True"
+   ],
+   "tests_new/test_focus_09_sortedlist_contains.py::test_sortedList_contains_with_duplicates": [
+    "sortedcontainers/sortedlist.py:379  -> not ",
+    "sortedcontainers/sortedlist.py:380 False -> True"
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_duplicate_values": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_existing_value": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_last_element": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_middle_element": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_multiple_times": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_with_negative_values": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard.py::test_discard_with_zero": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard_reach.py::test_discard_after_add": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard_reach.py::test_discard_first_and_last": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard_reach.py::test_discard_middle_element": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_19_sortedlist_discard_reach.py::test_discard_with_duplicate_values": [
+    "sortedcontainers/sortedlist.py:411  -> not "
+   ],
+   "tests_new/test_focus_27_sortedlist_delete.py::test_delete_from_small_list_triggers_merge": [
+    "sortedcontainers/sortedlist.py:512  -> not ",
+    "sortedcontainers/sortedlist.py:1563  -> not ",
+    "sortedcontainers/sortedlist.py:1563 != -> =="
+   ],
+   "tests_new/test_focus_18_sortedlist_bisect_left.py::test_empty_list_returns_zero": [
+    "sortedcontainers/sortedlist.py:1186 not  -> (removed)",
+    "sortedcontainers/sortedlist.py:1187 1 -> 0"
+   ],
+   "tests_new/test_focus_18_sortedlist_bisect_left.py::test_empty_list_with_negative_value": [
+    "sortedcontainers/sortedlist.py:1186 not  -> (removed)",
+    "sortedcontainers/sortedlist.py:1187 1 -> 0"
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_after_add": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_after_update": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_boundary_values": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_multiple_duplicates": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_single_value": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_08_sortedlist_count.py::test_count_zero_duplicates": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_23_sortedlist_check.py::test_after_multiplication": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_35_sortedlist_expand.py::test_expand_with_duplicates": [
+    "sortedcontainers/sortedlist.py:1253 != -> ==",
+    "sortedcontainers/sortedlist.py:1253  -> not "
+   ],
+   "tests_new/test_focus_03_sortedlist_index.py::test_index_stop_negative_one": [
+    "sortedcontainers/sortedlist.py:1419  -> not ",
+    "sortedcontainers/sortedlist.py:1419 is -> is not",
+    "sortedcontainers/sortedlist.py:1422 -= -> +=",
+    "sortedcontainers/sortedlist.py:1423  -> not ",
+    "sortedcontainers/sortedlist.py:1423 > -> <"
+   ],
+   "tests_new/test_focus_03_sortedlist_index.py::test_index_stop_negative_two": [
+    "sortedcontainers/sortedlist.py:1419  -> not ",
+    "sortedcontainers/sortedlist.py:1419 is -> is not",
+    "sortedcontainers/sortedlist.py:1422 -= -> +=",
+    "sortedcontainers/sortedlist.py:1423  -> not ",
+    "sortedcontainers/sortedlist.py:1423 > -> <"
+   ],
+   "tests_new/test_focus_04_sortedkeylist_contains.py::test_key_matches_but_value_not_present": [
+    "sortedcontainers/sortedlist.py:1749  -> not ",
+    "sortedcontainers/sortedlist.py:1749 is not -> is",
+    "sortedcontainers/sortedlist.py:1921 not  -> (removed)",
+    "sortedcontainers/sortedlist.py:1927  -> not ",
+    "sortedcontainers/sortedlist.py:1938 True -> False",
+    "sortedcontainers/sortedlist.py:1927 == -> !=",
+    "sortedcontainers/sortedlist.py:1938  -> not ",
+    "sortedcontainers/sortedlist.py:1939  -> not ",
+    "sortedcontainers/sortedlist.py:1939 != -> =="
+   ],
+   "tests_new/test_focus_42_sortedkeylist_bisect_key_right.py::test_insert_at_beginning": [
+    "sortedcontainers/sortedlist.py:1749  -> not ",
+    "sortedcontainers/sortedlist.py:1749 is not -> is",
+    "sortedcontainers/sortedlist.py:2339 not  -> (removed)"
+   ],
+   "tests_new/test_focus_42_sortedkeylist_bisect_key_right.py::test_key_larger_than_all_elements": [
+    "sortedcontainers/sortedlist.py:1749  -> not ",
+    "sortedcontainers/sortedlist.py:1749 is not -> is",
+    "sortedcontainers/sortedlist.py:2339 not  -> (removed)"
+   ],
+   "tests_new/test_focus_34_sortedkeylist_expand.py::test_expand_multiple_sublists": [
+    "sortedcontainers/sortedlist.py:2570 >= -> <="
+   ],
+   "tests_new/test_focus_34_sortedkeylist_expand.py::test_expand_triggers_when_exceeds_double_load": [
+    "sortedcontainers/sortedlist.py:2570 >= -> <=",
+    "sortedcontainers/sortedlist.py:2570 4 -> 3"
+   ],
+   "tests_new/test_focus_34_sortedkeylist_expand.py::test_expand_with_load_factor_1": [
+    "sortedcontainers/sortedlist.py:2570 >= -> <="
+   ],
+   "tests_new/test_focus_37_sortedset_count.py::test_count_empty_set": [
+    "sortedcontainers/sortedset.py:400 1 -> 0"
+   ],
+   "tests_new/test_focus_37_sortedset_count.py::test_count_multiple_values": [
+    "sortedcontainers/sortedset.py:400 1 -> 0"
+   ],
+   "tests_new/test_focus_37_sortedset_count.py::test_count_value_not_in_set": [
+    "sortedcontainers/sortedset.py:400 1 -> 0"
+   ],
+   "tests_new/test_focus_37_sortedset_count.py::test_count_with_duplicates_not_allowed": [
+    "sortedcontainers/sortedset.py:400 1 -> 0"
+   ],
+   "tests_new/test_focus_37_sortedset_count.py::test_count_with_strings": [
+    "sortedcontainers/sortedset.py:400 1 -> 0"
+   ]
+  }
+ }
+}

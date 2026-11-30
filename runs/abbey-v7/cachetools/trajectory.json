@@ -1,0 +1,599 @@
+{
+ "focused_loop": [
+  {
+   "function": "cached",
+   "written": true,
+   "repaired": true,
+   "tests": 12,
+   "failing": 8,
+   "unreached": 4,
+   "reach_tests": 0
+  },
+  {
+   "function": "_TimedCache._Timer",
+   "skipped": "no source"
+  },
+  {
+   "function": "cachedmethod",
+   "written": true,
+   "repaired": true,
+   "tests": 17,
+   "failing": 10,
+   "unreached": 2,
+   "reach_tests": 0
+  },
+  {
+   "function": "fifo_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "lfu_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "lru_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "mru_cache",
+   "written": true,
+   "tests": 8,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "rr_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "ttl_cache",
+   "written": true,
+   "repaired": true,
+   "tests": 7,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.__getitem__",
+   "written": true,
+   "tests": 10,
+   "failing": 6,
+   "unreached": 0
+  },
+  {
+   "function": "TTLCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.expire",
+   "written": true,
+   "repaired": true,
+   "tests": 11,
+   "failing": 9,
+   "unreached": 0
+  },
+  {
+   "function": "TTLCache.expire",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "LFUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 6,
+   "unreached": 0
+  },
+  {
+   "function": "TTLCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 10,
+   "failing": 6,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.__iter__",
+   "written": true,
+   "repaired": true,
+   "tests": 9,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.__init__",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.pop",
+   "written": true,
+   "tests": 9,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.__delitem__",
+   "written": true,
+   "tests": 9,
+   "failing": 3,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.__setitem__",
+   "written": true,
+   "repaired": true,
+   "tests": 0,
+   "failing": 0,
+   "unreached": 2,
+   "reach_tests": 0
+  },
+  {
+   "function": "LFUCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.__contains__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 7,
+   "unreached": 2,
+   "reach_tests": 0
+  },
+  {
+   "function": "TTLCache.__contains__",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache._Item",
+   "skipped": "no source"
+  },
+  {
+   "function": "LFUCache.__setitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "TTLCache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "_DefaultSize.__setitem__",
+   "written": false
+  },
+  {
+   "function": "_cache.decorator",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 2,
+   "reach_tests": 8
+  },
+  {
+   "function": "hashkey",
+   "written": true,
+   "tests": 8,
+   "failing": 1,
+   "unreached": 0
+  },
+  {
+   "function": "typedkey",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.get",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.getsizeof",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.setdefault",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "LRUCache.__getitem__",
+   "written": true,
+   "tests": 10,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "MRUCache.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "_DefaultSize.__getitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "_DefaultSize.pop",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "_HashedTuple.__hash__",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.__contains__",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.__delitem__",
+   "written": true,
+   "tests": 8,
+   "failing": 5,
+   "unreached": 0
+  },
+  {
+   "function": "Cache.__repr__",
+   "written": true,
+   "tests": 8,
+   "failing": 6,
+   "unreached": 0
+  },
+  {
+   "function": "FIFOCache.popitem",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "LRUCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 0,
+   "unreached": 0
+  },
+  {
+   "function": "MRUCache.__update",
+   "written": true,
+   "tests": 11,
+   "failing": 6,
+   "unreached": 0
+  },
+  {
+   "function": "MRUCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "RRCache.popitem",
+   "written": true,
+   "tests": 8,
+   "failing": 2,
+   "unreached": 0
+  },
+  {
+   "function": "TLRUCache.popitem",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 4,
+   "unreached": 0
+  },
+  {
+   "function": "TTLCache.__setitem__",
+   "written": false
+  },
+  {
+   "function": "TTLCache.popitem",
+   "written": true,
+   "repaired": true,
+   "tests": 8,
+   "failing": 8,
+   "unreached": 1,
+   "reach_tests": 6
+  }
+ ],
+ "verdicts": [],
+ "repair_check": {
+  "failing": 133,
+  "repairable": 48,
+  "dropped": 85,
+  "finished": true,
+  "tried": 235,
+  "candidates": 235,
+  "repairs": {
+   "tests_new/test_focus_43_fifocache_popitem.py::test_popitem_after_add_then_add_again": [
+    "cachetools/__init__.py:38 1 -> 2",
+    "cachetools/__init__.py:76  -> not ",
+    "cachetools/__init__.py:76 not in -> in",
+    "cachetools/__init__.py:76 or -> and",
+    "cachetools/__init__.py:77 + -> -",
+    "cachetools/__init__.py:85 += -> -=",
+    "cachetools/__init__.py:79  -> not ",
+    "cachetools/__init__.py:79 in -> not in"
+   ],
+   "tests_new/test_focus_18_cache_init.py::test_init_with_getsizeof_none": [
+    "cachetools/__init__.py:49  -> not "
+   ],
+   "tests_new/test_focus_26_lfucache_setitem.py::test_lfu_setitem_with_getsizeof": [
+    "cachetools/__init__.py:49  -> not "
+   ],
+   "tests_new/test_focus_43_fifocache_popitem.py::test_popitem_with_custom_getsizeof": [
+    "cachetools/__init__.py:49  -> not "
+   ],
+   "tests_new/test_focus_15_lfucache_getitem.py::test_lfu_getitem_frequency_tiebreak": [
+    "cachetools/__init__.py:54 0 -> 1",
+    "cachetools/__init__.py:77 > -> >="
+   ],
+   "tests_new/test_focus_42_cache_repr.py::test_repr_cache_with_large_maxsize": [
+    "cachetools/__init__.py:54 0 -> 1"
+   ],
+   "tests_new/test_focus_42_cache_repr.py::test_repr_cache_with_one_item": [
+    "cachetools/__init__.py:54 0 -> 1"
+   ],
+   "tests_new/test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_many_items_access_order": [
+    "cachetools/__init__.py:76  -> not ",
+    "cachetools/__init__.py:76 not in -> in",
+    "cachetools/__init__.py:76 or -> and",
+    "cachetools/__init__.py:77 + -> -",
+    "cachetools/__init__.py:85 += -> -=",
+    "cachetools/__init__.py:79  -> not ",
+    "cachetools/__init__.py:79 in -> not in"
+   ],
+   "tests_new/test_focus_15_lfucache_getitem.py::test_lfu_getitem_multiple_accesses": [
+    "cachetools/__init__.py:76  -> not ",
+    "cachetools/__init__.py:76 not in -> in",
+    "cachetools/__init__.py:76 or -> and",
+    "cachetools/__init__.py:77 + -> -",
+    "cachetools/__init__.py:85 += -> -=",
+    "cachetools/__init__.py:79  -> not ",
+    "cachetools/__init__.py:79 in -> not in",
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_item_at_maxsize": [
+    "cachetools/__init__.py:76  -> not ",
+    "cachetools/__init__.py:76 not in -> in",
+    "cachetools/__init__.py:76 or -> and",
+    "cachetools/__init__.py:77 + -> -",
+    "cachetools/__init__.py:85 += -> -=",
+    "cachetools/__init__.py:79  -> not ",
+    "cachetools/__init__.py:79 in -> not in"
+   ],
+   "tests_new/test_focus_47_rrcache_popitem.py::test_popitem_multiple_calls": [
+    "cachetools/__init__.py:76 not in -> in",
+    "cachetools/__init__.py:76 or -> and"
+   ],
+   "tests_new/test_focus_15_lfucache_getitem.py::test_lfu_getitem_access_order": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_getitem.py::test_lfu_getitem_after_eviction": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_15_lfucache_getitem.py::test_lfu_getitem_cache_size_boundary": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_26_lfucache_setitem.py::test_lfu_setitem_evicts_least_frequent": [
+    "cachetools/__init__.py:181 += -> -="
+   ],
+   "tests_new/test_focus_35_lrucache_getitem.py::test_getitem_lru_eviction": [
+    "cachetools/__init__.py:211  -> not ",
+    "cachetools/__init__.py:211 in -> not in"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateEvictionOrder::test_eviction_removes_oldest_when_accessing_middle": [
+    "cachetools/__init__.py:252  -> not ",
+    "cachetools/__init__.py:275 False -> True",
+    "cachetools/__init__.py:252 in -> not in"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateSizeBoundary::test_cache_size_2": [
+    "cachetools/__init__.py:252  -> not ",
+    "cachetools/__init__.py:275 False -> True",
+    "cachetools/__init__.py:252 in -> not in"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateSizeBoundary::test_cache_size_3": [
+    "cachetools/__init__.py:252  -> not ",
+    "cachetools/__init__.py:275 False -> True",
+    "cachetools/__init__.py:252 in -> not in"
+   ],
+   "tests_new/test_focus_36_mrucache_getitem.py::test_getitem_at_maxsize_updates_mru": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_36_mrucache_getitem.py::test_getitem_existing_key_updates_order": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_36_mrucache_getitem.py::test_getitem_missing_key_does_not_update_cache": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_36_mrucache_getitem.py::test_getitem_multiple_accesses_updates_order": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_36_mrucache_getitem.py::test_getitem_preserves_values": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateEvictionOrder::test_access_moves_item_to_most_recently_used": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateMultipleAccesses::test_access_lru_item_makes_it_mru": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_45_mrucache_update.py::TestMRUCacheUpdateMultipleAccesses::test_multiple_accesses_updates_order": [
+    "cachetools/__init__.py:275 False -> True"
+   ],
+   "tests_new/test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_item_access_does_not_expire": [
+    "cachetools/__init__.py:311  -> not ",
+    "cachetools/__init__.py:311 == -> !=",
+    "cachetools/__init__.py:311 0 -> 1",
+    "cachetools/__init__.py:321 += -> -=",
+    "cachetools/__init__.py:321 1 -> 0",
+    "cachetools/__init__.py:325 -= -> +=",
+    "cachetools/__init__.py:325 1 -> 2",
+    "cachetools/__init__.py:321 1 -> 2",
+    "cachetools/__init__.py:325 1 -> 0"
+   ],
+   "tests_new/test_focus_27_ttlcache_delitem.py::TestTTLCacheDelitem::test_delitem_expired_key_raises_keyerror": [
+    "cachetools/__init__.py:432 + -> -",
+    "cachetools/__init__.py:441 not  -> (removed)",
+    "cachetools/__init__.py:441 <= -> >="
+   ],
+   "tests_new/test_focus_27_ttlcache_delitem.py::TestTTLCacheDelitem::test_delitem_just_after_expiry_fails": [
+    "cachetools/__init__.py:432 + -> -",
+    "cachetools/__init__.py:441 not  -> (removed)",
+    "cachetools/__init__.py:441 <= -> >="
+   ],
+   "tests_new/test_focus_50_ttlcache_popitem_reach.py::test_popitem_mixed_expired_and_valid": [
+    "cachetools/__init__.py:432 + -> -",
+    "cachetools/__init__.py:482 not  -> (removed)",
+    "cachetools/__init__.py:482 < -> >"
+   ],
+   "tests_new/test_focus_14_ttlcache_expire.py::test_expire_boundary_within_ttl": [
+    "cachetools/__init__.py:474 is -> is not",
+    "cachetools/__init__.py:474  -> not ",
+    "cachetools/__init__.py:482 < -> <="
+   ],
+   "tests_new/test_focus_13_tlrucache_expire.py::TLRUCacheExpireTest::test_expire_preserves_non_expired_items": [
+    "cachetools/__init__.py:521 False -> True",
+    "cachetools/__init__.py:594  -> not ",
+    "cachetools/__init__.py:594 is not -> is",
+    "cachetools/__init__.py:605 or -> and"
+   ],
+   "tests_new/test_focus_13_tlrucache_expire.py::TLRUCacheExpireTest::test_expire_with_time_equal_to_expiration": [
+    "cachetools/__init__.py:521 False -> True",
+    "cachetools/__init__.py:594  -> not ",
+    "cachetools/__init__.py:594 is not -> is",
+    "cachetools/__init__.py:605 or -> and"
+   ],
+   "tests_new/test_focus_13_tlrucache_expire.py::TLRUCacheExpireTest::test_expire_with_time_just_before_expiration": [
+    "cachetools/__init__.py:521 False -> True",
+    "cachetools/__init__.py:594  -> not ",
+    "cachetools/__init__.py:594 is not -> is",
+    "cachetools/__init__.py:605 or -> and"
+   ],
+   "tests_new/test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_just_past_expiry_is_expired": [
+    "cachetools/__init__.py:546 not  -> (removed)",
+    "cachetools/__init__.py:555 not  -> (removed)",
+    "cachetools/__init__.py:546 <= -> >=",
+    "cachetools/__init__.py:547  -> not ",
+    "cachetools/__init__.py:555 <= -> >="
+   ],
+   "tests_new/test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_expired_item_raises_keyerror": [
+    "cachetools/__init__.py:555 not  -> (removed)",
+    "cachetools/__init__.py:555 <= -> >=",
+    "cachetools/__init__.py:574 not  -> (removed)",
+    "cachetools/__init__.py:574 <= -> >="
+   ],
+   "tests_new/test_focus_20_tlrucache_delitem.py::TLRUCacheDelItemTest::test_delete_item_just_after_expiry": [
+    "cachetools/__init__.py:555 not  -> (removed)",
+    "cachetools/__init__.py:555 <= -> >=",
+    "cachetools/__init__.py:574 not  -> (removed)",
+    "cachetools/__init__.py:574 <= -> >="
+   ],
+   "tests_new/test_focus_10_tlrucache_getitem.py::TLRUCacheGetItemTest::test_new_item_after_expired_item": [
+    "cachetools/__init__.py:605 not  -> (removed)",
+    "cachetools/__init__.py:605 < -> >"
+   ],
+   "tests_new/test_focus_06_lru_cache.py::test_lru_cache_callable_maxsize": [
+    "cachetools/func.py:72  -> not ",
+    "cachetools/func.py:72 is -> is not"
+   ],
+   "tests_new/test_focus_06_lru_cache.py::test_lru_cache_callable_with_none": [
+    "cachetools/func.py:72  -> not ",
+    "cachetools/func.py:72 is -> is not"
+   ],
+   "tests_new/test_focus_06_lru_cache.py::test_lru_cache_callable_with_zero": [
+    "cachetools/func.py:72  -> not ",
+    "cachetools/func.py:72 is -> is not"
+   ],
+   "tests_new/test_focus_07_mru_cache.py::TestMRUCacheCallableMaxsize::test_callable_maxsize_triggers_branch": [
+    "cachetools/func.py:89  -> not ",
+    "cachetools/func.py:89 is -> is not"
+   ],
+   "tests_new/test_focus_07_mru_cache.py::TestMRUCacheDefaultParameters::test_default_maxsize": [
+    "cachetools/func.py:89  -> not ",
+    "cachetools/func.py:89 is -> is not"
+   ],
+   "tests_new/test_focus_07_mru_cache.py::TestMRUCacheEdgeCases::test_maxsize_zero": [
+    "cachetools/func.py:89  -> not ",
+    "cachetools/func.py:89 is -> is not"
+   ],
+   "tests_new/test_focus_07_mru_cache.py::TestMRUCacheNormalMaxsize::test_normal_maxsize": [
+    "cachetools/func.py:89  -> not ",
+    "cachetools/func.py:89 is -> is not"
+   ],
+   "tests_new/test_focus_07_mru_cache.py::TestMRUCacheTypedParameter::test_typed_false": [
+    "cachetools/func.py:89  -> not ",
+    "cachetools/func.py:89 is -> is not"
+   ],
+   "tests_new/test_focus_30_hashkey.py::test_hashkey_kwargs_sorted": [
+    "cachetools/keys.py:40  -> not "
+   ]
+  }
+ }
+}

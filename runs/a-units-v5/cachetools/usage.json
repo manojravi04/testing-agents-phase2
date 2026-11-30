@@ -1,0 +1,17 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 2454,
+  "model_calls": 40,
+  "prompt_tokens": 253037,
+  "completion_tokens": 95736,
+  "total_tokens": 348773,
+  "token_limit": 400000,
+  "cost_usd": 0.039664,
+  "test_files": [
+    "test_cached.py",
+    "test_lfucache.py",
+    "test_tlrucache.py",
+    "test_ttlcache.py"
+  ]
+}

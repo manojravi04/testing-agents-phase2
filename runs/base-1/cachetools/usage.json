@@ -1,0 +1,14 @@
+{
+  "project": "cachetools",
+  "exit_status": "Submitted",
+  "seconds": 256,
+  "model_calls": 27,
+  "prompt_tokens": 396172,
+  "completion_tokens": 5012,
+  "total_tokens": 401184,
+  "token_limit": 400000,
+  "cost_usd": 0.040369,
+  "test_files": [
+    "test_cache.py"
+  ]
+}

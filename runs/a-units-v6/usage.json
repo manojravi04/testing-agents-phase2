@@ -1,0 +1,24 @@
+{
+  "run": "a-units-v6",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student_v6",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 4109,
+      "model_calls": 33,
+      "prompt_tokens": 273302,
+      "completion_tokens": 89087,
+      "total_tokens": 362389,
+      "token_limit": 400000,
+      "cost_usd": 0.040693,
+      "test_files": [
+        "test_cached.py",
+        "test_lfu_cache.py",
+        "test_tlrucache.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.040693,
+  "total_tokens": 362389
+}

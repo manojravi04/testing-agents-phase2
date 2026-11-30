@@ -1,0 +1,22 @@
+{
+  "run": "a-units-1",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 408,
+      "model_calls": 38,
+      "prompt_tokens": 387873,
+      "completion_tokens": 5641,
+      "total_tokens": 393514,
+      "token_limit": 400000,
+      "cost_usd": 0.039633,
+      "test_files": [
+        "test_expire.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.039633,
+  "total_tokens": 393514
+}

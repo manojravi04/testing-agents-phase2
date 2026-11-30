@@ -1,13 +1,13 @@
 
 """Coordinate testing strategies and route eligible techniques to generators."""
 
-from student.strategies.boundary import (
+from .boundary import (
     generate_boundary_cases,
     generate_equivalence_partitions,
 )
-from student.strategies.metamorphic import get_applicable_relations
-from student.strategies.property_based import select_properties
-from student.strategies.mutation_guidance import get_mutation_guidance
+from .metamorphic import get_applicable_relations
+from .property_based import select_properties
+from .mutation_guidance import get_mutation_guidance
 
 
 TECHNIQUES = {

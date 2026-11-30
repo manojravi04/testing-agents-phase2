@@ -1,0 +1,27 @@
+{
+  "run": "base-1",
+  "bugs": 20,
+  "bugs_found": 0,
+  "false_alarms": 2,
+  "detection_rate": 0.0,
+  "score": -1.0,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 25,
+      "valid_tests": 23,
+      "false_alarms": 2,
+      "false_alarm_tests": [
+        "test_cache.py::TestCache::test_getsizeof_custom",
+        "test_cache.py::TestCache::test_getsizeof_large_value"
+      ],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": -1.0
+    }
+  ]
+}

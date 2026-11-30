@@ -1,0 +1,27 @@
+{
+  "run": "v5-sc",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student_v5",
+  "projects": [
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 4136,
+      "model_calls": 30,
+      "prompt_tokens": 267752,
+      "completion_tokens": 85798,
+      "total_tokens": 353550,
+      "token_limit": 400000,
+      "cost_usd": 0.039645,
+      "test_files": [
+        "test_sortedkeylist_part3.py",
+        "test_sortedlist_part1.py",
+        "test_sortedlist_part4.py",
+        "test_sortedlist_part5.py",
+        "test_sortedset_part1.py",
+        "test_sortedset_part2.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.039645,
+  "total_tokens": 353550
+}

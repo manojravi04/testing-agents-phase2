@@ -1,0 +1,49 @@
+{
+  "run": "v9-ct",
+  "bugs": 40,
+  "bugs_found": 6,
+  "false_alarms": 1,
+  "detection_rate": 0.15,
+  "score": 5.5,
+  "projects": [
+    {
+      "project": "cachetools",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 7,
+      "valid_tests": 6,
+      "false_alarms": 1,
+      "false_alarm_tests": [
+        "test_tlrucache___delitem.py::TLrucacheDelitemTest::test_tlu_delitem_expired_at_boundary"
+      ],
+      "bugs_found": 6,
+      "found": [
+        "__init__-574-2c9defcb",
+        "__init__-664-bb4d8d66",
+        "__init__-675-f0be1827",
+        "__init__-441-60f9fa4c",
+        "__init__-670-78a2b942",
+        "__init__-686-c06d53e8"
+      ],
+      "detection_rate": 0.3,
+      "score": 5.5
+    },
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [
+        "no test files to measure"
+      ],
+      "rejected_files": {},
+      "tests": 0,
+      "valid_tests": 0,
+      "false_alarms": 0,
+      "false_alarm_tests": [],
+      "bugs_found": 0,
+      "found": [],
+      "detection_rate": 0.0,
+      "score": 0.0
+    }
+  ]
+}

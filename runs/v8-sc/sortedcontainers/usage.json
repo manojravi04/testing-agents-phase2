@@ -1,0 +1,23 @@
+{
+  "project": "sortedcontainers",
+  "exit_status": "Submitted",
+  "seconds": 4246,
+  "model_calls": 42,
+  "prompt_tokens": 283405,
+  "completion_tokens": 98414,
+  "total_tokens": 381819,
+  "token_limit": 400000,
+  "cost_usd": 0.043103,
+  "test_files": [
+    "test_sortedkeylist___contains.py",
+    "test_sortedkeylist_irange_key.py",
+    "test_sortedlist___contains.py",
+    "test_sortedlist___delitem.py",
+    "test_sortedlist__check.py",
+    "test_sortedlist__delete.py",
+    "test_sortedlist_bisect_left.py",
+    "test_sortedlist_count.py",
+    "test_sortedlist_discard.py",
+    "test_sortedlist_index.py"
+  ]
+}

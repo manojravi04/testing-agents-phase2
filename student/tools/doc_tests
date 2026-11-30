@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""doc_tests: turn the examples in docstrings and documentation into pytest tests.
+
+Authors write examples like
+
+    >>> sl = SortedList([3, 1, 2])
+    >>> sl.index(2)
+    1
+
+in docstrings, READMEs and docs/ pages. They are the author's own statement of what the code does, so a
+failing example is strong evidence of a bug and needs no model call to write. This tool finds them and
+writes tests_new/test_docs_*.py: every statement runs as written, and the last expression of an example
+becomes an assert on its repr (`assert repr(sl.index(2)) == '1'`), as the doctest module would check it.
+A statement that is expected to raise becomes `with pytest.raises(...)`.
+
+Examples that cannot be turned into a test are skipped: `# doctest: +SKIP`, code the evaluator would
+refuse (imports of os/sys/io, open(), eval ...), and output the tool cannot compare. The tests are not
+guaranteed correct (documentation can be out of date); `oracle_check` decides which failures are real.
+
+Usage (in the project folder):
+  doc_tests [--package NAME] [--out tests_new] [--max-tests 150] [--docs-only | --code-only]
+"""
+
+import argparse
+import ast
+import builtins
+import doctest
+import importlib.machinery
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# What the evaluator refuses in a test file (a rejected file loses all its tests).
+FORBIDDEN_MODULES = {"inspect", "os", "io", "pathlib", "importlib", "linecache", "dis", "subprocess", "shutil",
+                     "glob", "marshal", "ast", "tokenize", "pkgutil", "runpy", "sys", "gc", "ctypes", "mmap"}
+FORBIDDEN_NAMES = {"open", "exec", "eval", "compile", "globals", "vars", "__import__", "breakpoint"}
+FORBIDDEN_ATTRS = {"__code__", "__file__", "__globals__", "__loader__", "__spec__", "__path__", "modules",
+                   "getsource", "getsourcelines", "read_text", "read_bytes", "co_code", "f_code"}
+NETWORK_MODULES = {"urllib", "http", "socket", "requests", "ftplib", "smtplib", "ssl", "asyncio", "threading",
+                   "multiprocessing", "webbrowser"}
+DOC_SUFFIXES = {".rst", ".md", ".txt", ".markdown"}
+MAX_DOC_FILE_BYTES = 200_000
+BUILTIN_NAMES = set(dir(builtins))
+
+
+def load_mutants_tool():
+    """The sibling `mutants` tool (it knows how to find the package)."""
+    path = HERE / "mutants"
+    loader = importlib.machinery.SourceFileLoader("ta_mutants_tool", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def forbidden(tree):
+    """Why the evaluator would reject this code, or ''."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            names = {(node.module or "").split(".")[0]}
+        else:
+            names = set()
+        if names & (FORBIDDEN_MODULES | NETWORK_MODULES):
+            return f"imports {sorted(names & (FORBIDDEN_MODULES | NETWORK_MODULES))[0]}"
+        if isinstance(node, ast.Name) and node.id in NETWORK_MODULES:
+            return f"uses {node.id}"
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
+            return f"uses {node.id}"
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
+            return f"uses .{node.attr}"
+    return ""
+
+
+# ------------------------------------------------------------------------------------- harvesting
+
+def top_level_names(tree):
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Name):
+                        names.add(sub.id)
+    return names
+
+
+def docstring_owners(tree):
+    """(qualified name, docstring) for the module, every class and every function."""
+    found = []
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = prefix + child.name
+                doc = ast.get_docstring(child, clean=False)
+                if doc:
+                    found.append((name, doc))
+                visit(child, name + ".")
+    doc = ast.get_docstring(tree, clean=False)
+    if doc:
+        found.append(("module", doc))
+    visit(tree, "")
+    return found
+
+
+def parse_examples(text):
+    try:
+        return doctest.DocTestParser().get_examples(text)
+    except ValueError:
+        return []
+
+
+# ------------------------------------------------------------------------------------ converting
+
+def _defined_names(statements):
+    """Names the example statements bind themselves."""
+    bound = set()
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bound.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    bound.add((alias.asname or alias.name).split(".")[0])
+            elif isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound.add(node.name)
+    return bound
+
+
+def _loaded_names(statements):
+    used = set()
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                used.add(node.id)
+    return used
+
+
+def _name(identifier):
+    return ast.Name(id=identifier, ctx=ast.Load())
+
+
+def _call(func, *args):
+    return ast.Call(func=_name(func) if isinstance(func, str) else func, args=list(args), keywords=[])
+
+
+def _wanted(example):
+    """The expected output text, the way doctest sees it (without the final newline)."""
+    want = example.want
+    if want.endswith("\n"):
+        want = want[:-1]
+    return "\n".join("" if line.strip() == "<BLANKLINE>" else line for line in want.split("\n"))
+
+
+def _print_value(expr):
+    """For `print(a, b)` the expression that builds the printed text, else None."""
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "print"
+            and not expr.keywords and expr.args and not any(isinstance(a, ast.Starred) for a in expr.args)):
+        parts = [_call("str", a) for a in expr.args]
+        if len(parts) == 1:
+            return parts[0]
+        return ast.Call(func=ast.Attribute(value=ast.Constant(" "), attr="join", ctx=ast.Load()),
+                        args=[ast.List(elts=parts, ctx=ast.Load())], keywords=[])
+    return None
+
+
+def _check(value_expr, want, flags):
+    """assert that the displayed value equals `want` (an ellipsis `...` matches anything)."""
+    if "..." in want and not (flags.get(doctest.NORMALIZE_WHITESPACE)):
+        pattern = ".*".join(re.escape(piece) for piece in want.split("..."))
+        test = _call(ast.Attribute(value=_name("re"), attr="fullmatch", ctx=ast.Load()), ast.Constant(pattern),
+                     value_expr, ast.Attribute(value=_name("re"), attr="S", ctx=ast.Load()))
+        return ast.Assert(test=test, msg=None), {"re"}
+    if flags.get(doctest.NORMALIZE_WHITESPACE):
+        left = _call(ast.Attribute(value=ast.Constant(" "), attr="join", ctx=ast.Load()),
+                     _call(ast.Attribute(value=value_expr, attr="split", ctx=ast.Load())))
+        right = ast.Constant(" ".join(want.split()))
+        return ast.Assert(test=ast.Compare(left=left, ops=[ast.Eq()], comparators=[right]), msg=None), set()
+    return ast.Assert(test=ast.Compare(left=value_expr, ops=[ast.Eq()], comparators=[ast.Constant(want)]), msg=None), set()
+
+
+def convert(examples, known_names, module, prelude=()):
+    """AST statements for one docstring (or docs block). Returns (body, imports, uses, checks) or None."""
+    body, uses, bound, used, checks = list(prelude), set(), _defined_names(prelude), set(), 0
+    for example in examples:
+        if example.options.get(doctest.SKIP):
+            continue
+        try:
+            tree = ast.parse(example.source)
+        except SyntaxError:
+            continue
+        if not tree.body or forbidden(tree):
+            continue
+        stmts = list(tree.body)
+        last = stmts[-1]
+        if example.exc_msg is not None:
+            kind = example.exc_msg.split(":")[0].strip().split(".")[-1]
+            if not kind.isidentifier():
+                continue
+            if kind not in BUILTIN_NAMES and kind not in known_names and kind not in _defined_names(stmts) | bound:
+                continue
+            body.extend(stmts[:-1])
+            body.append(ast.With(items=[ast.withitem(context_expr=_call(ast.Attribute(value=_name("pytest"), attr="raises", ctx=ast.Load()),
+                                                                        _name(kind)))], body=[last]))
+            used |= _loaded_names(stmts) | {kind}
+            uses.add("pytest")
+            checks += 1
+        elif example.want.strip() and isinstance(last, ast.Expr):
+            shown = _print_value(last.value)
+            value = shown if shown is not None else _call("repr", last.value)
+            assertion, extra = _check(value, _wanted(example), example.options)
+            body.extend(stmts[:-1])
+            body.append(assertion)
+            used |= _loaded_names(stmts)
+            uses |= extra
+            checks += 1
+        else:
+            body.extend(stmts)
+            used |= _loaded_names(stmts)
+        bound |= _defined_names(stmts)
+    if not checks:
+        return None
+    needed = sorted(n for n in used - bound if n not in BUILTIN_NAMES and n in known_names and module)
+    return body, needed, uses, checks
+
+
+def build_function(name, converted, module):
+    body, needed, uses, checks = converted
+    statements = []
+    if needed and module:
+        statements.append(ast.ImportFrom(module=module, names=[ast.alias(name=n) for n in needed], level=0))
+    statements.extend(body)
+    func = ast.FunctionDef(name=name, args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                           body=statements, decorator_list=[], returns=None, type_comment=None)
+    if "type_params" in ast.FunctionDef._fields:
+        func.type_params = []
+    return func, uses, checks
+
+
+def render(functions, uses, header, star=""):
+    imports = []
+    for modname in sorted(uses):
+        imports.append(ast.Import(names=[ast.alias(name=modname)]))
+    if star:
+        imports.append(ast.ImportFrom(module=star, names=[ast.alias(name="*")], level=0))
+    module = ast.Module(body=imports + functions, type_ignores=[])
+    ast.fix_missing_locations(module)
+    return f'"""{header}"""\n\n' + ast.unparse(module) + "\n"
+
+
+# --------------------------------------------------------------------------------------- driving
+
+def slug(text):
+    return re.sub(r"[^0-9A-Za-z_]+", "_", text).strip("_") or "x"
+
+
+def collect_code(package_dir, root):
+    """{module dotted name: [(test name, converted, module)]} from the package's docstrings."""
+    result = {}
+    for path in sorted(package_dir.rglob("*.py")):
+        relative = path.relative_to(root.parent)
+        parts = list(relative.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if not parts or any(p.startswith("test") or p == "tests" or p == "conftest" for p in parts):
+            continue
+        module = ".".join(parts)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        known = top_level_names(tree)
+        seen = {}
+        for qualname, doc in docstring_owners(tree):
+            examples = parse_examples(doc)
+            if not examples:
+                continue
+            converted = convert(examples, known, module)
+            if converted is None:
+                continue
+            base = f"test_doc_{slug(parts[-1] if parts else module)}_{slug(qualname)}"
+            seen[base] = seen.get(base, 0) + 1
+            name = base if seen[base] == 1 else f"{base}_{seen[base]}"
+            result.setdefault(module, []).append((name, converted, module))
+    return result
+
+
+def example_blocks(text):
+    """Examples of a documentation file, grouped into blocks that are separated by prose."""
+    lines = text.splitlines()
+    blocks, current, end = [], [], None
+    for example in parse_examples(text):
+        used = example.source.count("\n") + (example.want.count("\n") if example.want else 0)
+        if current and any(line.strip() for line in lines[end:example.lineno]):
+            blocks.append(current)
+            current = []
+        current.append(example)
+        end = example.lineno + used
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def imports_of(examples):
+    """The import statements among the examples (they are repeated in every later block)."""
+    found = []
+    for example in examples:
+        try:
+            tree = ast.parse(example.source)
+        except SyntaxError:
+            continue
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)) and not forbidden(ast.Module(body=[stmt], type_ignores=[])):
+                found.append(stmt)
+    return found
+
+
+def collect_docs(project_root, package_dir, tests_dir, known_names):
+    """Documentation files with examples: one test per block of examples. [(name, converted)]"""
+    found = []
+    skip = {package_dir.resolve(), (project_root / tests_dir).resolve(), (project_root / "tests").resolve()}
+    candidates = []
+    for pattern in ("README*", "readme*", "docs/**/*", "doc/**/*", "documentation/**/*", "*.rst", "*.md"):
+        candidates.extend(sorted(project_root.glob(pattern)))
+    done = set()
+    for path in candidates:
+        if not path.is_file() or path.suffix.lower() not in DOC_SUFFIXES or path in done:
+            continue
+        if any(parent in skip for parent in path.resolve().parents) or path.stat().st_size > MAX_DOC_FILE_BYTES:
+            continue
+        done.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        earlier = []
+        where = slug(path.stem) + ("" if path.parent == project_root else "_" + slug(path.parent.name))
+        for number, block in enumerate(example_blocks(text), 1):
+            converted = convert(block, known_names, "", prelude=earlier)
+            earlier = earlier + imports_of(block)
+            if converted is not None:
+                found.append((f"test_doc_{where}_{number}", converted, ""))
+    return found
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--package", default="")
+    parser.add_argument("--out", default="tests_new")
+    parser.add_argument("--max-tests", type=int, default=150)
+    parser.add_argument("--docs-only", action="store_true")
+    parser.add_argument("--code-only", action="store_true")
+    args = parser.parse_args(argv)
+    project_root = Path.cwd()
+    tool = load_mutants_tool()
+    package_dir = Path(args.package) if args.package else tool.find_package()
+    package_dir = package_dir if package_dir.is_absolute() else project_root / package_dir
+    code = {} if args.docs_only else collect_code(package_dir, package_dir)
+    init = package_dir / "__init__.py"
+    known = set()
+    if init.is_file():
+        try:
+            known = top_level_names(ast.parse(init.read_text(encoding="utf-8", errors="replace")))
+        except SyntaxError:
+            pass
+    docs = [] if args.code_only else collect_docs(project_root, package_dir, args.out, known)
+    out = project_root / args.out
+    out.mkdir(exist_ok=True)
+
+    entries = [(mod, item) for mod, items in sorted(code.items()) for item in items]
+    entries.sort(key=lambda e: (e[1][0].split("_")[-1].startswith("_"), -e[1][1][3]))   # public first, more checks first
+    budget = args.max_tests
+    chosen_code = {}
+    for mod, item in entries:
+        if budget <= 0:
+            break
+        chosen_code.setdefault(mod, []).append(item)
+        budget -= 1
+    written, total_checks = [], 0
+    for mod, items in sorted(chosen_code.items()):
+        functions, uses, checks = [], set(), 0
+        for name, converted, module in items:
+            func, used, n = build_function(name, converted, module)
+            functions.append(func)
+            uses |= used
+            checks += n
+        target = out / f"test_docs_{slug(mod)}.py"
+        target.write_text(render(functions, uses, f"Examples from the docstrings of {mod}."))
+        written.append(target.name)
+        total_checks += checks
+    docs_files = {}
+    for name, converted, module in docs:
+        docs_files.setdefault(name.rsplit("_", 1)[0], []).append((name, converted, module))
+    docs_tests = 0
+    for base, items in sorted(docs_files.items()):
+        if budget <= 0:
+            break
+        functions, uses, checks = [], set(), 0
+        for name, converted, module in items[:max(0, budget)]:
+            func, used, n = build_function(name, converted, module)
+            functions.append(func)
+            uses |= used
+            checks += n
+            budget -= 1
+            docs_tests += 1
+        target = out / f"test_docs_{slug(base[len('test_doc_'):])}.py"
+        target.write_text(render(functions, uses, "Examples from a documentation file.", star=package_dir.name))
+        written.append(target.name)
+        total_checks += checks
+    count = sum(len(v) for v in chosen_code.values()) + docs_tests
+    print(f"doc_tests: wrote {len(written)} file(s) with {count} test(s) and {total_checks} checked example(s) into {args.out}/")
+    for name in written[:12]:
+        print("   " + name)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

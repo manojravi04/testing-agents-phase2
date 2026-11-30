@@ -1,0 +1,45 @@
+{
+  "run": "final-v9d-1",
+  "student": "/Users/araz/Projects/testing-agents-phase2-team/student",
+  "projects": [
+    {
+      "project": "cachetools",
+      "exit_status": "Submitted",
+      "seconds": 2444,
+      "model_calls": 35,
+      "prompt_tokens": 307184,
+      "completion_tokens": 59271,
+      "total_tokens": 366455,
+      "token_limit": 400000,
+      "cost_usd": 0.039609,
+      "test_files": [
+        "test_cached.py",
+        "test_forms_cachetools_func.py",
+        "test_tlrucache_expire.py"
+      ]
+    },
+    {
+      "project": "sortedcontainers",
+      "exit_status": "Submitted",
+      "seconds": 2646,
+      "model_calls": 36,
+      "prompt_tokens": 306785,
+      "completion_tokens": 67916,
+      "total_tokens": 374701,
+      "token_limit": 400000,
+      "cost_usd": 0.040866,
+      "test_files": [
+        "test_auto_sortedkeylist.py",
+        "test_auto_sortedlist.py",
+        "test_auto_sortedlist__n1.py",
+        "test_auto_sortedlist__n2.py",
+        "test_auto_sortedset.py",
+        "test_defaults.py",
+        "test_sortedlist_index.py",
+        "test_sortedlist_pop__n1.py"
+      ]
+    }
+  ],
+  "cost_usd": 0.080475,
+  "total_tokens": 741156
+}

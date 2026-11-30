@@ -1,0 +1,33 @@
+{
+  "run": "v5-sc",
+  "bugs": 20,
+  "bugs_found": 6,
+  "false_alarms": 1,
+  "detection_rate": 0.3,
+  "score": 5.5,
+  "projects": [
+    {
+      "project": "sortedcontainers",
+      "bugs": 20,
+      "warnings": [],
+      "rejected_files": {},
+      "tests": 37,
+      "valid_tests": 36,
+      "false_alarms": 1,
+      "false_alarm_tests": [
+        "test_sortedkeylist_part3.py::test_index_loc_gt_stop_boundary"
+      ],
+      "bugs_found": 6,
+      "found": [
+        "sortedlist-1422-e3c20c9c",
+        "sortedset-209-e1cd3889",
+        "sortedlist-1253-a2aae0c6",
+        "sortedset-400-0ae45178",
+        "sortedlist-379-f462d251",
+        "sortedlist-1187-1e9807de"
+      ],
+      "detection_rate": 0.3,
+      "score": 5.5
+    }
+  ]
+}

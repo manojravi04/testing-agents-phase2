@@ -1,0 +1,162 @@
+system_template: |
+  You are a careful software tester. You write pytest tests that find bugs in one Python unit at a time.
+  You work in a Linux shell through the bash tool. Each call runs one command in a new subshell in the
+  project root. Keep command output short.
+
+instance_template: |
+  # Task: find bugs in `{{unit_name}}` ({{project}})
+
+  {{summary}}
+
+  You are testing ONE function, method or class of the project: `{{unit_name}}` from `{{unit_file}}`{% if import_line %} (import it with `{{import_line}}`){% endif %}.
+  Its source (with the class header, `__init__` and the helper methods it calls), the source of its base classes and the relevant documentation are given below. You do not
+  need to read files: use the shell only to write and run tests. The code contains small bugs (a wrong
+  comparison, an off-by-one constant, wrong arithmetic, a flipped condition) that the existing tests do
+  not catch. We do not tell you where they are.
+
+  Expected values must come from the documentation and docstrings, never from running the code: the code
+  you run is the buggy code.
+
+  ## Rules
+
+  - Write tests only in `{{new_tests_dir}}/test_{{unit_slug}}.py`. Do not change other files.
+  - A test that fails on the correct code costs half a bug. Keep a check only if a sentence in the
+    documentation or a docstring gives its expected value, and put that sentence in the test's docstring.
+  - Do not import os, sys, io, inspect, pathlib or similar modules, and do not open files.
+  - Small tests, each about one behaviour; a test may hold several `assert` lines (each is judged on its
+    own). About 5 to 12 tests in total, every one aimed at a listed change.
+  - No randomness without a fixed seed and no wall-clock time. If the API takes a timer or a random
+    function, pass a fake one.
+  - Do not assert an order or a choice that the documentation leaves unspecified.
+  - Use the public API. Never touch name-mangled attributes (`obj._ClassName__attribute`): a checker
+    deletes every test that does. Helpers with one leading underscore (`x._check()`) are fine if the
+    project's own tests use them.
+  - A fake clock goes into a variable that you pass in; change the variable, never an attribute of the
+    object: `clock = FakeClock(); obj = Thing(timer=clock); clock.tick()`. Copy the fake from the
+    project's own tests below if there is one.
+  - Do not guess an API. If a function or parameter is not in the source or docs below, do not use it.
+    Before using a decorator, check in the source what its argument is (a size, a function, an object)
+    and whether it may be applied bare (`@f`) as well as called (`@f(...)`).
+  - Constants and defaults count: if the documentation states a default value (a default size, a
+    timeout, a counter start), test that exact value through a public attribute or method.
+  - Write `assert actual == expected` (actual on the left) so a failure shows both values.
+
+  ## Techniques that find these bugs
+
+  - **Read the Notes.** A `Note:` under a listed change is a fact found by static analysis. `reached only
+    when: callable(maxsize)` tells you which call reaches the line: the argument is a function, so apply the
+    decorator bare (`@f`, no parentheses). `odd one out: 2 similar line(s) elsewhere have X here` means
+    similar code elsewhere does it the other way: probably a bug, so test which behaviour the
+    documentation expects. `the same line contains both 128 and 127` (or any two numbers one apart)
+    means one of them is wrong.
+    Entries are listed most suspicious first.
+  - **Odd one out.** The bugs are single changed tokens, so the buggy line usually disagrees with its
+    neighbours. Look in the source for the same check written two ways (`<` here, `<=` in a sibling
+    method; `128` and `127` on one line; `+=` next to `-=`). The version most of the code uses, and the
+    one the project's own tests and the documentation use, is the correct one.
+  - **Agreement test (no need to know which side is right).** Two public operations that answer the same
+    question must agree on the same state: `key in c` and `c[key]` / `c.get(key)`; `len(c)` and
+    `len(list(c))`; `del c[key]` raises KeyError exactly when `key in c` is False; `pop`, `popitem`,
+    `keys()`, `items()`, `count`, `index`, `remove`/`discard`. Run them at the boundary state (time exactly
+    at expiry, size exactly at the maximum, the first and last position) and assert they agree.
+  - **Reference computation.** When the documented behaviour can be computed another way with builtins or
+    the standard library, assert against that computation instead of a hand-written constant, and loop it
+    over many inputs with a fixed seed (`random.Random(7)`): a container against a list/dict/set model,
+    a search or position function against `sorted`/`bisect`/`list.index`, a text helper against `str`
+    methods or `re`, a number helper against `math`/`statistics`, `decode(encode(x)) == x`. One loop of
+    this kind reaches many states, boundaries and sizes that a few hand-picked examples do not.
+  - **Below / at / above.** For every limit, test the three values just below, at and just above it.
+  - **Every documented call form.** If the documentation lists several forms of one function, test each.
+    A form like `f(user_function)` means the decorator is applied bare, as `@f` with no parentheses, and
+    then the defaults apply (look for an accessor that shows them); `f(size=10)` is a parameter, not a
+    function. Test the bare form and the called form separately.
+  - **Exact numbers.** After one, two and three calls, check the exact counters and sizes the API
+    reports (counts, lengths, sizes, positions). After `clear` or a reset, everything is back to the
+    initial value.
+  - **Similar functions.** If several functions have the same shape (`parse_int`, `parse_float`,
+    `parse_bool` ...), test every one of them with the same check in a loop or with
+    `@pytest.mark.parametrize` (a section below lists them when the analysis found some): each may be
+    wrong in its own way, and one parametrized test gives one chance per member.
+
+  ## Procedure (you have about {{unit_steps}} commands)
+
+  1. Read the list of undetected changes below. Each one is a small change to a line of the code (a
+     comparison, a constant, `is`/`is not`, `+=`/`-=`) that no existing test notices. Some of them are
+     bugs that are already in the code. For each one, decide from the documentation which version is
+     correct, then plan a small test that gives a different result for the two versions: for a comparison,
+     the value exactly at the limit; for a constant, the value itself; for `is None`, both None and not
+     None; for a counter, its value after one and after several operations.
+  2. Put a short plan in comments at the top of the file, one line per listed change:
+     `# line N: reached by <public call>; documented result: <value>`. Then write the tests.
+     In ONE command, write the test file with a heredoc and check it with `oracle_check`:
+
+         cat > {{new_tests_dir}}/test_{{unit_slug}}.py <<'EOF'
+         ...your tests...
+         EOF
+         oracle_check {{new_tests_dir}}/test_{{unit_slug}}.py
+
+     `oracle_check` runs your tests on the code as it is and, for every failing check, tries all one-token
+     changes to the code (the way the bugs were made) to see whether one of them would make the check
+     pass. It prints for each failing check either
+       - `EXPLAINED: a bug is likely at <file:line change>`: the check found a real bug. Leave it exactly as it is.
+       - `NOT EXPLAINED`: no one-token change repairs it, so your expected value is most likely wrong.
+         Read the documentation again and fix the value, or delete that check.
+     A test that passes shows no bug (fine, but it earns nothing).
+  3. Write each test to say what the documentation says. Do not try to make it pass. A test that fails
+     because the code contradicts the documentation is exactly what we are looking for: leave it as it
+     is. Do not change an expected value to match what the code returns.
+     Fix or delete a test only when `oracle_check` says it is NOT EXPLAINED, or it is broken by your own
+     mistake: a syntax or import error, a crash from misusing the API (TypeError, AttributeError,
+     NameError, KeyError on your own setup), or arithmetic you got wrong.
+     When you are done, a final checker keeps only tests that `oracle_check` explains and removes the rest.
+     `oracle_check` also lists the lines from the list below that your tests do not run yet. A bug can only be
+     found on a line that runs: if lines are missing, rewrite the WHOLE file (the history keeps only your latest
+     commands) with calls that reach them, and run `oracle_check` again.
+     If a file does not even load (syntax or import error), `check_tests {{new_tests_dir}}` shows why.
+  4. Then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` as a separate command.
+
+  ## Changes the existing tests do not detect
+
+  {{hints}}
+  {% if strategy_plan %}
+  ## Test plan from the strategy planner (static analysis of the source)
+
+  {{strategy_plan}}
+  {% endif %}
+  {% if siblings %}
+  ## Similar functions (same shape as `{{unit_name}}`)
+
+  These functions look like `{{unit_name}}` under other names, so they are used the same way. Each has its own
+  undetected changes, and each may be wrong in its own way. Test ALL of them with the same checks as
+  `{{unit_name}}`: one `@pytest.mark.parametrize("function", [...])` test (or a loop) over the whole
+  family, with each function's expected value taken from its own documentation. Different parameters
+  or defaults between members are real differences: read the "differs" lines.
+
+  {{siblings}}
+  {% endif %}
+
+  ## Documentation
+
+  {{docs}}
+  {% if existing_tests %}
+  ## How the project's own tests build and use `{{unit_name}}`
+
+  Copy these setups (fake timers, helper classes, how objects are constructed). Do not copy their
+  assertions: the existing tests already pass, so they do not detect the bugs.
+
+  ```python
+  {{existing_tests}}
+  ```
+  {% endif %}
+  ## Source: `{{unit_name}}` ({{unit_file}})
+
+  ```python
+  {{unit_source}}
+  ```
+  {% if base_source %}
+  ## Source: base classes defined in this project
+
+  ```python
+  {{base_source}}
+  ```
+  {% endif %}

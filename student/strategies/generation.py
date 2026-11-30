@@ -4,14 +4,14 @@
 import hashlib
 import re
 
-from student.strategies.boundary import generate_boundary_cases
-from student.strategies.metamorphic import build_assertion
-from student.strategies.property_based import (
+from .boundary import generate_boundary_cases
+from .metamorphic import build_assertion
+from .property_based import (
     HYPOTHESIS_STRATEGIES,
     build_hypothesis_test,
     normalize_annotation,
 )
-from student.strategies.validation import validate_test_source
+from .validation import validate_test_source
 
 
 ALLOWED_EXCEPTIONS = {
