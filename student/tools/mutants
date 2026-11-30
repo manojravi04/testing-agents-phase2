@@ -69,12 +69,9 @@ def function_spans(tree: ast.AST) -> list[tuple[int, int, str]]:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = prefix + child.name
-                body_start = child.body[0].lineno if child.body else child.lineno
-                if (child.body and isinstance(child.body[0], ast.Expr)
-                        and isinstance(getattr(child.body[0], "value", None), ast.Constant)
-                        and len(child.body) > 1):
-                    body_start = child.body[1].lineno  # skip the docstring too
-                spans.append((body_start, child.end_lineno, name))
+                # From the `def` line on: default argument values are documented behaviour
+                # (e.g. "index defaults to -1") and bugs there are real bugs.
+                spans.append((child.lineno, child.end_lineno, name))
                 visit(child, name + ".")
             elif isinstance(child, ast.ClassDef):
                 visit(child, prefix + child.name + ".")
@@ -297,12 +294,15 @@ def main() -> int:
             cache["package_hash"] = _hash_package(package)
             cache["results"] = results = {}
         covered = set(cache["covered"])
-        per_test_timeout = max(5.0, 3 * cache.get("baseline_seconds", 2) + 2)
+        # Generous: a slow or busy machine must not turn a surviving mutant into a "caught" one.
+        per_test_timeout = max(15.0, 5 * cache.get("baseline_seconds", 2) + 5)
+        retry_timeout = max(60.0, 4 * per_test_timeout)
 
         # 2. Mutants on lines no test runs survive without running anything.
         todo = []
+        retries = {m["id"] for m in mutants if results.get(m["id"]) == "timeout"}
         for m in mutants:
-            if m["id"] in results:
+            if m["id"] in results and m["id"] not in retries:
                 continue
             if f"{m['file']}:{m['line']}" not in covered:
                 results[m["id"]] = "uncovered"
@@ -340,13 +340,19 @@ def main() -> int:
             for pid in list(running):
                 m, w, t0, text = running[pid]
                 done, status = os.waitpid(pid, os.WNOHANG)
-                timed_out = not done and time.time() - t0 > per_test_timeout
+                limit = retry_timeout if m["id"] in retries else per_test_timeout
+                timed_out = not done and time.time() - t0 > limit
                 if timed_out:
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
                 if done or timed_out:
                     code = None if timed_out else os.waitstatus_to_exitcode(status)
-                    results[m["id"]] = "survived" if code == 0 else "killed"
+                    if timed_out:
+                        # First time: "timeout" (retried later with a longer limit);
+                        # timing out again means a real hang, which the tests catch.
+                        results[m["id"]] = "killed" if m["id"] in retries else "timeout"
+                    else:
+                        results[m["id"]] = "survived" if code == 0 else "killed"
                     (Path(dirs[w]) / m["file"]).write_text(text)
                     free.append(w)
                     del running[pid]
@@ -373,21 +379,23 @@ def _hash_package(package: Path) -> str:
 def report(mutants, results, args, seconds):
     tested = [m for m in mutants if m["id"] in results]
     survived = [m for m in tested if results[m["id"]] in ("survived", "uncovered")]
-    killed = sum(1 for m in tested if results[m["id"]] == "killed")
+    killed = sum(1 for m in tested if results[m["id"]] in ("killed", "timeout"))
     uncovered = sum(1 for m in tested if results[m["id"]] == "uncovered")
     functions = {}
     for m in mutants:
         f = functions.setdefault((m["file"], m["function"]), {"tested": 0, "survived": []})
         if m["id"] in results:
             f["tested"] += 1
-            if results[m["id"]] != "killed":
+            if results[m["id"]] in ("survived", "uncovered"):
                 f["survived"].append(m)
     ranked = sorted(((k, v) for k, v in functions.items() if v["survived"]),
                     key=lambda kv: (-len({m["line"] for m in kv[1]["survived"]}),
                                     -len(kv[1]["survived"]), kv[0]))
     if args.json:
+        pending = sum(1 for m in tested if results[m["id"]] == "timeout")
         print(json.dumps({
             "mutants": len(mutants), "tested": len(tested), "killed": killed,
+            "left": len(mutants) - len(tested) + pending,
             "survived": len(survived), "not_run_by_tests": uncovered, "seconds": round(seconds, 1),
             "functions": [{"file": f, "function": fn, "tested": v["tested"],
                            "survived": [{"line": m["line"], "change": f'{m["original"]} -> {m["replacement"] or "(removed)"}',

@@ -2,7 +2,7 @@
 
 Run from the project workspace after mutation analysis (agent.py calls it):
 
-    python repaircheck.py <tests_dir> [--time SECONDS]
+    python repaircheck.py <tests_dir> [--time SECONDS] [--plus-one]
 
 Idea (mutation-based oracle check). The agent sees buggy code, so a new test that
 fails is either a bug-finder or a wrong test. The bugs we look for are small code
@@ -29,7 +29,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 STATE = Path(".repaircheck_state.json")
-PER_RUN_SECONDS = 20
+PER_RUN_SECONDS = 45   # generous: a busy machine must not turn a fix into 'no fix'
 
 
 class Recorder:
@@ -75,6 +75,24 @@ def wait_all(running, timeout):
                 del running[pid]
                 yield info
         time.sleep(0.005)
+
+
+def apply_edits(workdir, edits, originals):
+    """Write each file with all edits applied to its ORIGINAL text (offsets are original)."""
+    by_file = {}
+    for m in edits:
+        by_file.setdefault(m["file"], []).append(m)
+    for file, items in by_file.items():
+        path = Path(workdir) / file
+        text = originals.setdefault(path, path.read_text())
+        for m in sorted(items, key=lambda m: -m["start"]):
+            text = text[:m["start"]] + m["replacement"] + text[m["end"]:]
+        path.write_text(text)
+
+
+def restore(originals):
+    for path, text in originals.items():
+        path.write_text(text)
 
 
 def load_mutants_tool():
@@ -131,7 +149,9 @@ def main():
         # 2. Candidate repairs: mutants the existing tests do not catch, then unjudged ones.
         mutants = tool.generate(package)
         candidates = [m for m in mutants if results.get(m["id"]) in ("survived", "uncovered")]
-        candidates += [m for m in mutants if m["id"] not in results]
+        # Not yet judged, or only timed out so far: still possible fixes (checked against the
+        # existing tests before they count).
+        candidates += [m for m in mutants if results.get(m["id"]) in (None, "timeout")]
         tried = set(state["tried"])
         queue = [m for m in candidates if m["id"] not in tried]
 
@@ -159,11 +179,11 @@ def main():
                 if out.exists():
                     outcome = json.loads(out.read_text())
                     fixed = [n for n in failing if outcome.get(n) == "passed"]
-                if fixed and m["id"] not in results:
+                if fixed and results.get(m["id"]) not in ("survived", "uncovered"):
                     # Unjudged mutant: it only counts if the existing tests still pass.
                     check = tmp / f"c{w}.json"
                     pid = fork_pytest(dirs[w], ["tests"], str(check))
-                    list(wait_all({pid: (None, time.time())}, 60))
+                    list(wait_all({pid: (None, time.time())}, 180))
                     existing = json.loads(check.read_text()) if check.exists() else {}
                     if not existing or any(o == "failed" for o in existing.values()):
                         fixed = []
@@ -212,7 +232,56 @@ def main():
                 path.write_text(text)
             state["combined"] = {"fixes": len(chosen), "recovered": len(recovered),
                                  "existing_tests_pass": bool(existing) and not any(
-                                     o == "failed" for o in existing.values())}
+                                     o == "failed" for o in existing.values()),
+                                 "chosen": [m["id"] for m in chosen]}
+
+        # 4. Broad tests (e.g. property-based) run into several bugs: known fixes plus ONE
+        #    more small change. A test that then passes has found that one extra bug.
+        combo = state.get("combined") or {}
+        if "--plus-one" in sys.argv and failing and "combined" in state \
+                and combo.get("existing_tests_pass") and not state.get("plus_done"):
+            by_id = {m["id"]: m for m in mutants}
+            chosen = [by_id[i] for i in combo.get("chosen", []) if i in by_id]
+            taken = {(m["file"], m["start"]) for m in chosen}
+            plus_tried = set(state.setdefault("plus_tried", []))
+            queue2 = [m for m in candidates if m["id"] not in plus_tried
+                      and (m["file"], m["start"]) not in taken]
+            while queue2 and time.time() - started < budget:
+                rest = [n for n in failing if n not in state["repairable"]]
+                if not rest:
+                    break
+                running, free = {}, list(range(workers))
+                while queue2 and free:
+                    m = queue2.pop(0)
+                    w = free.pop()
+                    originals = {}
+                    apply_edits(dirs[w], chosen + [m], originals)
+                    out = tmp / f"p{w}.json"
+                    if out.exists():
+                        out.unlink()
+                    pid = fork_pytest(dirs[w], rest, str(out))
+                    running[pid] = ((m, w, originals, out, rest), time.time())
+                for (m, w, originals, out, rest_run) in wait_all(running, PER_RUN_SECONDS):
+                    fixed = []
+                    if out.exists():
+                        outcome = json.loads(out.read_text())
+                        fixed = [n for n in rest_run if outcome.get(n) == "passed"]
+                    if fixed:
+                        # The combination must keep the existing tests passing.
+                        check = tmp / f"pc{w}.json"
+                        pid = fork_pytest(dirs[w], ["tests"], str(check))
+                        list(wait_all({pid: (None, time.time())}, 60))
+                        existing = json.loads(check.read_text()) if check.exists() else {}
+                        if not existing or any(o == "failed" for o in existing.values()):
+                            fixed = []
+                    restore(originals)
+                    state["plus_tried"].append(m["id"])
+                    change = (f'known fixes + {m["file"]}:{m["line"]} {m["original"]} -> '
+                              f'{m["replacement"] or "(removed)"}')
+                    for n in fixed:
+                        state["repairable"].setdefault(n, []).append(change)
+            if not queue2:
+                state["plus_done"] = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try:
@@ -221,15 +290,22 @@ def main():
             pass
 
     tried_ids = set(state.get("tried", []))
-    done = (len(tried_ids) >= len(candidates) and "combined" in state) or not state.get("failing") \
-        or (len(tried_ids) >= len(candidates) and not state.get("fixers"))
+    combo = state.get("combined") or {}
+    plus_needed = "--plus-one" in sys.argv and bool(combo.get("existing_tests_pass")) and any(
+        n not in state.get("repairable", {}) for n in state.get("failing", []))
+    done = not state.get("failing") \
+        or (len(tried_ids) >= len(candidates) and not state.get("fixers")) \
+        or (len(tried_ids) >= len(candidates) and "combined" in state
+            and (not plus_needed or state.get("plus_done")))
     # All mutants on lines the existing tests do not check have been tried (the rest are
     # mutants the analysis has not judged yet): enough to decide when time runs short.
     known_done = all(m["id"] in tried_ids for m in candidates
                      if results.get(m["id"]) in ("survived", "uncovered"))
     print(json.dumps({"done": done, "known_done": known_done or done,
                       "tried": len(tried_ids), "candidates": len(candidates),
-                      "combined": state.get("combined"),
+                      "combined": {k: v for k, v in (state.get("combined") or {}).items()
+                                   if k != "chosen"},
+                      "plus_tried": len(state.get("plus_tried", [])),
                       "failing": state.get("failing", []),
                       "repairable": state.get("repairable", {})}))
 

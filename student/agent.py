@@ -49,6 +49,9 @@ FOCUS_USE_MUTANTS = True
 # Coverage-guided second pass: if the first tests never execute some of the function's
 # unchecked lines, ask once more for tests that reach them (naming the branch conditions).
 FOCUS_REACH_PASS = True
+# Second tries: once every function has its first tests, spend the remaining budget on a
+# second, different set of tests per function (runs find different bugs; keep all valid tests).
+FOCUS_SECOND_TRIES = True
 VERDICT_LOG = []
 CRASH_ERRORS = {
     "TypeError", "AttributeError", "NameError", "UnboundLocalError", "ImportError",
@@ -108,7 +111,10 @@ def _run_mutation_analysis(env, package):
                 progress = json.loads(output)
             except ValueError:
                 break
-            if progress.get("tested", 0) >= progress.get("mutants", 0):
+            left = progress.get("left")
+            if left is None:
+                left = progress.get("mutants", 0) - progress.get("tested", 0)
+            if left <= 0:
                 break
 
         if not output:
@@ -1393,6 +1399,10 @@ specification, never the code's current behaviour.
   `pytest.raises` instead of expecting False or None.
 - Assert exact results and the full state afterwards (for example `list(s) == [1, 2, 3]`, the exact
   returned value, the exact size), not only a length or a truthy value: weak asserts miss bugs.
+- If the function would return the same values even when it is wrong (for example caching or
+  memoization: a cached function returns the same result either way), check the documented
+  observable effects instead: how many times the wrapped function really ran (count calls in a
+  list or counter), documented statistics or info objects, sizes, and which entries remain.
 - Make sure every unchecked line listed above actually runs in at least one test: look at the
   conditions in the code that lead to it (an argument value, a call form, a state) and set them up.
 - Do not call private names (starting with `_`) or check private attributes. If the function under
@@ -1416,6 +1426,20 @@ Your earlier tests, for reference:
 ```python
 {code}
 ```
+
+Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
+
+SECOND_TEMPLATE = """{prompt}
+
+## Tests already written for this function
+```python
+{code}
+```
+
+Write a NEW complete test file with 4 to 8 DIFFERENT tests: other input values and sizes, longer
+sequences of operations, interactions with other methods of the class, and documented edge cases the
+tests above do not cover. Do not repeat those tests. Expected values still come only from the
+documentation.
 
 Reply with one bash tool call: cat > {path} << 'EOF' ... EOF"""
 
@@ -1581,6 +1605,7 @@ def _focused_loop(model, env, task):
     focus = shlex.quote(str(here / "focus.py"))
     check = shlex.quote(str(here / "postcheck.py"))
     log = []
+    first_tries = []
     targets = _focus_targets(env, task) if FOCUS_USE_MUTANTS else _plain_targets(env, task)
     print(f"Focused loop: {len(targets)} functions with uncaught mutants")
     for number, target in enumerate(targets, 1):
@@ -1617,6 +1642,8 @@ def _focused_loop(model, env, task):
             example=ctx.get("example") or "(none)", package=task.package, path=path)
         try:
             code = _write_check_repair(model, env, task, prompt, path, entry, check)
+            if code:
+                first_tries.append((number, target, prompt, path, code, entry))
             if code and FOCUS_REACH_PASS and target["survivors"] \
                     and getattr(model, "tokens_left", 10 ** 9) > 2 * FOCUS_MIN_TOKENS:
                 unreached = _unreached_lines(env, task, target, path, focus)
@@ -1636,6 +1663,27 @@ def _focused_loop(model, env, task):
         print(f"Focused loop {number}/{len(targets)} {target['qualname']}: "
               f"{entry.get('tests', 0)} tests, {entry.get('failing', 0)} failing; "
               f"{getattr(model, 'tokens_left', '?')} tokens left")
+    # Second tries, most promising functions first, while the budget lasts.
+    if FOCUS_SECOND_TRIES:
+        for number, target, prompt, path, code, entry in first_tries:
+            if getattr(model, "tokens_left", 0) < 2 * FOCUS_MIN_TOKENS:
+                print("Second tries: token budget nearly used; stopping.")
+                break
+            # Named to sort after every first-try file: if the 300-test limit forces files to
+            # be dropped (from the end, alphabetically), second tries go first.
+            try_path = path.replace("/test_focus_", "/test_try2_")
+            second = SECOND_TEMPLATE.format(
+                prompt=prompt.rsplit("\nReply with one bash tool call", 1)[0],
+                code=code[:3000], path=try_path)
+            try_entry = {}
+            try:
+                _write_check_repair(model, env, task, second, try_path, try_entry, check)
+            except LimitsExceeded:
+                print("Second tries: token budget used up.")
+                break
+            entry["try2_tests"] = try_entry.get("tests", 0)
+            print(f"Second try {target['qualname']}: {try_entry.get('tests', 0)} tests; "
+                  f"{getattr(model, 'tokens_left', '?')} tokens left")
     try:
         Path(task.trajectory_path).write_text(json.dumps(
             {"focused_loop": log, "verdicts": VERDICT_LOG}, indent=1))
